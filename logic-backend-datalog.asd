@@ -1,9 +1,9 @@
 (defsystem "logic-backend-datalog"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "Pure-Lisp Datalog backend for logic-protocol: semi-naive, incremental (DRed), stratified negation, time steps"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "logic-protocol" "0.2.0"))
+  :depends-on ((:version "logic-protocol" "0.3.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")
