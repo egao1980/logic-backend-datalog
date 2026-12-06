@@ -155,7 +155,8 @@
 ;;;   derivations. Under :AUTO, P5.
 ;;;
 ;;; - FEATURES. :STRATIFIED-NEGATION :TIME-STEP :INCREMENTAL. Not :CHOICE,
-;;;   :CONSTRAINT or :UNSTRATIFIED-NEGATION (those are logic-backend-asp, L5);
+;;;   :CONSTRAINT, :WEAK-CONSTRAINTS or :UNSTRATIFIED-NEGATION (those are
+;;;   logic-backend-asp, L5; WEAK-INSTANCES still grounds weak rules here);
 ;;;   the protocol signals LOGIC-UNSUPPORTED-RULE / LOGIC-UNSTRATIFIABLE for
 ;;;   them, with USE-BACKEND.
 ;;;

@@ -5,7 +5,8 @@
     (ok (typep b 'logic-backend))
     (ok (eq (backend-name b) :datalog))
     (ok (subsetp '(:stratified-negation :time-step :incremental) (backend-features b)))
-    (ok (null (intersection '(:choice :constraint :unstratified-negation) (backend-features b))))))
+    (ok (null (intersection '(:choice :constraint :weak-constraints :unstratified-negation)
+                            (backend-features b))))))
 
 (deftest loading-sets-the-default
   ;; Loading sets the global default; the test-op also binds one.
@@ -18,6 +19,8 @@
           (logic-unsupported-rule (c) (eq (logic-error-feature c) :choice))))
     (ok (handler-case (progn (add-rule p '(rule :- (pick ?x) (bad ?x))) nil)
           (logic-unsupported-rule (c) (eq (logic-error-feature c) :constraint))))
+    (ok (handler-case (progn (add-rule p '(rule (weak 1 ?x) :- (item ?x))) nil)
+          (logic-unsupported-rule (c) (eq (logic-error-feature c) :weak-constraints))))
     (ok (handler-case (progn (add-rules p '((rule (p ?x) :- (d ?x) (not (q ?x)))
                                             (rule (q ?x) :- (d ?x) (not (p ?x)))))
                              nil)
