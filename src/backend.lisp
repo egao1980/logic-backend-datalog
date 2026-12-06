@@ -139,8 +139,9 @@
 ;;; - THREADS AND :ASSUME (0.3.0). BACKEND-ASSUME makes a copy-on-write
 ;;;   overlay (see ":ASSUME" below), so a query with :ASSUME costs about the
 ;;;   relations its facts reach, and never writes the program's state. Reads
-;;;   write no shared state: rules are compiled when installed, and the
-;;;   EXPLAIN caches are published whole (%PUBLISH). So any number of threads
+;;;   write no shared state: rules are compiled when installed, each plan
+;;;   run fills its own lookup keys (%RUN-SCRATCH, 0.4.1), and the EXPLAIN
+;;;   caches are published whole (%PUBLISH). So any number of threads
 ;;;   may read one state while no write runs (logic-protocol's contract).
 ;;;
 ;;; - TIME STEPS (Dedalus, :NEXT rules). BACKEND-TICK reads the :NEXT rules'
@@ -1086,7 +1087,9 @@ made: there is no undo, and no slot is tested for NIL at run time."
   (target 0 :type fixnum)             ; :BIND: the variable it sets
   (from 0 :type fixnum)               ; :BIND: the argument (0 or 1) it takes the value of
   (scratch nil))                      ; :SCAN: a cons for bucket keys; :PROBE and (not ATOM):
-                                      ;   a fact-shaped list; lookup keys only, never kept
+                                      ;   a fact-shaped list. A template only: static plans
+                                      ;   are shared by threads, so %RUN-PLAN fills a copy
+                                      ;   per run (logic-backend-datalog#11)
 
 (declaim (inline %arg %match))
 
@@ -1116,12 +1119,12 @@ coded 2."
           (loop for i below (length vars)
                 collect (let ((v (svref vars i))) (if v (svref env v) (svref consts i)))))))
 
-(defun %fill (step env)
-  "STEP's scratch fact holding C's values under ENV: a lookup key only."
+(defun %fill (step fact env)
+  "FACT, this run's copy of STEP's scratch, holding C's values under ENV: a
+lookup key only."
   (let* ((c (pstep-clit step))
          (vars (clit-vars c))
-         (consts (clit-consts c))
-         (fact (pstep-scratch step)))
+         (consts (clit-consts c)))
     (loop for cell on (cdr fact)
           for i of-type fixnum from 0
           do (setf (car cell) (let ((v (svref vars i))) (if v (svref env v) (svref consts i)))))
@@ -1379,17 +1382,17 @@ LITERALS with SEED's variables bound."
 
 ;;; The executor.
 
-(defun %bucket (tab step env)
+(defun %bucket (tab step key env)
   "The smallest candidate table of TAB for STEP under ENV: its ALL table when
 no position is known, else the smallest bucket of the known positions, NIL
-when one is missing. Stops at a bucket of one fact (P1)."
+when one is missing. Stops at a bucket of one fact (P1). KEY is this run's
+copy of STEP's scratch cons."
   (let ((keys (pstep-keys step)))
     (if (zerop (length keys))
         (rtab-all tab)
         (let* ((c (pstep-clit step))
                (vars (clit-vars c))
                (consts (clit-consts c))
-               (key (pstep-scratch step))
                (index (rtab-index tab))
                (best nil)
                (best-count 0))
@@ -1405,14 +1408,26 @@ when one is missing. Stops at a bucket of one fact (P1)."
                              best-count (hash-table-count b))
                        (when (<= best-count 1) (return best)))))))))))
 
-(defun %test-holds-p (st step env view)
+(defun %test-holds-p (st step scratch env view)
   "Does the filter STEP hold under ENV? A negated atom reads :OLD in VIEW
-:OLD and the model otherwise (as %FILTER-HOLDS-P)."
+:OLD and the model otherwise (as %FILTER-HOLDS-P). SCRATCH is this run's
+copy of STEP's scratch."
   (let ((c (pstep-clit step)))
     (ecase (clit-kind c)
       (:test (%builtin-holds (clit-relation c) (%arg c 0 env) (%arg c 1 env)))
       (:not-test (not (%builtin-holds (clit-relation c) (%arg c 0 env) (%arg c 1 env))))
-      (:not (not (%visible-p st (%fill step env) (if (eq view :old) :old :new)))))))
+      (:not (not (%visible-p st (%fill step scratch env) (if (eq view :old) :old :new)))))))
+
+(defun %run-scratch (plan)
+  "Fresh copies of PLAN's scratch keys for one run. Static plans live on the
+CRULE and many threads run them at once (README, Threads), so the keys a run
+writes must be its own (logic-backend-datalog#11)."
+  (declare (simple-vector plan))
+  (let ((scratch (make-array (length plan) :initial-element nil)))
+    (dotimes (k (length plan) scratch)
+      (let ((template (pstep-scratch (svref plan k))))
+        (when template
+          (setf (svref scratch k) (copy-list template)))))))
 
 (defun %run-plan (st plan start env view fn)
   "Run PLAN's steps from START on ENV in VIEW (:NEW or :OLD), calling FN with
@@ -1420,25 +1435,28 @@ ENV for every solution. ENV is overwritten afterwards: FN copies what it
 keeps, and writes no table a step may be reading (E1)."
   (declare (simple-vector plan env) (fixnum start) (function fn))
   (let ((n (length plan))
-        (rels (dstate-rels st)))
+        (rels (dstate-rels st))
+        (scratch (%run-scratch plan)))
+    (declare (simple-vector scratch))
     (labels ((run (k)
                (declare (fixnum k))
                (if (= k n)
                    (funcall fn env)
                    (let ((step (svref plan k)))
                      (ecase (pstep-op step)
-                       (:scan (scan step (1+ k)))
-                       (:probe (when (probe step) (run (1+ k))))
-                       (:test (when (%test-holds-p st step env view) (run (1+ k))))
+                       (:scan (scan step k))
+                       (:probe (when (probe step k) (run (1+ k))))
+                       (:test (when (%test-holds-p st step (svref scratch k) env view)
+                                (run (1+ k))))
                        (:bind (setf (svref env (pstep-target step))
                                     (%arg (pstep-clit step) (pstep-from step) env))
                               (run (1+ k)))))))
-             (walk (tab step next added exclude height)
+             (walk (tab step k added exclude height)
                ;; The facts of TAB's best bucket that match STEP, skipping
                ;; those ADDED (a *CHANGE* table) or in EXCLUDE, and keeping
                ;; only those of height <= HEIGHT when it is given.
                (when tab
-                 (let ((bucket (%bucket tab step env)))
+                 (let ((bucket (%bucket tab step (svref scratch k) env)))
                    (when bucket
                      (let* ((c (pstep-clit step))
                             (codes (pstep-codes step))
@@ -1451,29 +1469,29 @@ keeps, and writes no table a step may be reading (E1)."
                                                (let ((h (gethash f *heights*)))
                                                  (and h (<= h height))))
                                            (%match f codes vars consts env))
-                                  (run next))))))))
-             (walk-view (step next exclude)
+                                  (run (1+ k)))))))))
+             (walk-view (step k exclude)
                ;; :NEW is the model. :OLD is the model without the net
                ;; additions plus the net removals, read through their own
                ;; index (P4).
                (let ((rel (clit-relation (pstep-clit step))))
                  (if (eq view :old)
                      (let ((changes (and *change* (gethash rel *change*))))
-                       (walk (gethash rel rels) step next changes exclude nil)
+                       (walk (gethash rel rels) step k changes exclude nil)
                        (when changes
-                         (walk (%old-removed-rtab rel) step next nil exclude nil)))
-                     (walk (gethash rel rels) step next nil exclude nil))))
-             (scan (step next)
+                         (walk (%old-removed-rtab rel) step k nil exclude nil)))
+                     (walk (gethash rel rels) step k nil exclude nil))))
+             (scan (step k)
                (let ((source (pstep-source step)))
                  (if (eq source :view)
-                     (walk-view step next nil)
+                     (walk-view step k nil)
                      (ecase (car source)
-                       (:delta (walk (cdr source) step next nil nil nil))
-                       (:minus (walk-view step next (rtab-all (cdr source))))
+                       (:delta (walk (cdr source) step k nil nil nil))
+                       (:minus (walk-view step k (rtab-all (cdr source))))
                        (:height (walk (gethash (clit-relation (pstep-clit step)) rels)
-                                      step next nil nil (cadr source)))))))
-             (probe (step)
-               (let ((fact (%fill step env))
+                                      step k nil nil (cadr source)))))))
+             (probe (step k)
+               (let ((fact (%fill step (svref scratch k) env))
                      (source (pstep-source step)))
                  (if (eq source :view)
                      (%visible-p st fact view)

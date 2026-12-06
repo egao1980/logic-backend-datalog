@@ -9,6 +9,8 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.4.1 fixes concurrent reads (#11): compiled join plans kept per rule shared their lookup keys between threads, so a negated literal could be checked against another thread's fact (`:assume` answers through `not` were sometimes the unassumed model). Each plan run now fills its own keys. Needs logic-protocol 0.4.1 (its conformance suite gains the concurrent `:assume` + `not` test).
+
 Since 0.4.0 it needs logic-protocol 0.4.0 (one stratification per `add-rules` call, `explain :depth`, `proof-rules`; proofs here share subproofs, so the summaries are linear) and names `:weak-constraints` as unsupported (`weak-instances` still grounds weak rules on it).
 
 Since 0.3.0 a query with `:assume` reads a copy-on-write overlay (`backend-assume`): only the relations the assumed facts reach are copied, and the program's state is never written. Reads write no shared state (rules compile when added, EXPLAIN caches are published whole), so many threads can query one program at once while nobody writes it.
