@@ -277,3 +277,37 @@ difference."
 (deftest reference-reports-no-modes
   (ok (null (with-strategy (:reference) (collecting-modes (m) (mode-run))))
       "*MODE-HOOK* belongs to :AUTO"))
+
+;;; :ASSUME (0.3.0): the overlay BACKEND-ASSUME makes holds the model, base
+;;; facts and explanations of a program that got the facts by UPDATE, and
+;;; leaves the program as it was.
+
+(defun check-assume (seed)
+  (let* ((rng (make-rng seed))
+         (rules (random-program-rules rng))
+         (facts (random-batch rng (funcall rng 30)))
+         (p (make-program :rules rules :facts facts :budget :unlimited))
+         (model (program-facts p))
+         (extra (random-batch rng (1+ (funcall rng 8))))
+         (scratch (make-program :rules rules :facts (append facts extra) :budget :unlimited))
+         (backend (program-backend p))
+         (overlay (backend-assume backend (program-state p) (program-rules p)
+                                  (remove-duplicates extra :test #'equal)
+                                  (make-budget-meter :unlimited :query))))
+    (flet ((fail (what &rest details) (return-from check-assume (list* what details))))
+      (unless (equal (sort-facts (backend-facts backend overlay nil)) (program-facts scratch))
+        (fail :model))
+      (unless (equal (sort-facts (backend-base-facts backend overlay)) (program-base-facts scratch))
+        (fail :base-facts))
+      (dolist (f (append (program-facts scratch) (absent-atoms rng scratch 6)))
+        (unless (equal (explanation-sexp (backend-explain backend overlay f))
+                       (explanation-sexp (explain scratch f)))
+          (fail :explain f)))
+      (unless (equal (program-facts p) model)
+        (fail :program-changed)))
+    nil))
+
+(deftest-parametrize assume-equals-update
+    ((seed) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+  (let ((failure (check-assume seed)))
+    (ok (null failure) (format nil "seed ~D: ~S" seed failure))))

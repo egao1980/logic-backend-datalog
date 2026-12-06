@@ -136,6 +136,13 @@
 ;;;   the state as before the call on a non-local exit (an undo log, or work
 ;;;   on a copy that is installed at the end).
 ;;;
+;;; - THREADS AND :ASSUME (0.3.0). BACKEND-ASSUME makes a copy-on-write
+;;;   overlay (see ":ASSUME" below), so a query with :ASSUME costs about the
+;;;   relations its facts reach, and never writes the program's state. Reads
+;;;   write no shared state: rules are compiled when installed, and the
+;;;   EXPLAIN caches are published whole (%PUBLISH). So any number of threads
+;;;   may read one state while no write runs (logic-protocol's contract).
+;;;
 ;;; - TIME STEPS (Dedalus, :NEXT rules). BACKEND-TICK reads the :NEXT rules'
 ;;;   bodies against the current model, makes their heads the new base facts
 ;;;   (all other base facts go), and maintains the model incrementally from
@@ -241,7 +248,9 @@ round or level (P6).")
   (neg-readers (make-hash-table :test 'eq)) ; relation -> ((CRULE INDEX STRATUM) ...) (not ATOM)
   (log :off)                               ; undo log during a transaction
   (heights nil)                            ; EXPLAIN cache, dropped on every write
-  (cone nil))                              ; :AUTO EXPLAIN cache (P5), (COVERED . HEIGHTS), dropped likewise
+  (cone nil)                               ; :AUTO EXPLAIN cache (P5), (COVERED . HEIGHTS), dropped likewise
+  (parent-base nil)                        ; overlay (BACKEND-ASSUME): the parent's BASE, read only
+  (shared nil))                            ; overlay: EQ set of relations whose RTAB is the parent's
 
 (defun %stratum (st relation)
   (gethash relation (dstate-stratum-of st) 0))
@@ -251,7 +260,22 @@ round or level (P6).")
     (and tab (gethash fact (rtab-all tab)) t)))
 
 (defun base-p (st fact)
-  (and (gethash fact (dstate-base st)) t))
+  (and (or (gethash fact (dstate-base st))
+           (let ((parent (dstate-parent-base st)))
+             (and parent (gethash fact parent))))
+       t))
+
+(defun %map-base (fn st)
+  "Call FN on each base fact of ST (an overlay's parent's ones included)."
+  (let ((parent (dstate-parent-base st)))
+    (when parent
+      (maphash (lambda (f v) (declare (ignore v)) (funcall fn f)) parent)))
+  (maphash (lambda (f v) (declare (ignore v)) (funcall fn f)) (dstate-base st)))
+
+(defun %base-list (st)
+  (let ((facts '()))
+    (%map-base (lambda (f) (push f facts)) st)
+    facts))
 
 (defun %rtab-insert (tab fact)
   "Add FACT to TAB's ALL table and to the bucket of each of its arguments.
@@ -266,12 +290,21 @@ Buckets start small (P6)."
                                                             :size +small-table-size+))))
                    t))))
 
+(defun %writable (st relation)
+  "An overlay must never write a parent's RTAB (BACKEND-ASSUME copies every
+relation a write can reach up front)."
+  (let ((shared (dstate-shared st)))
+    (when (and shared (gethash relation shared))
+      (error "Datalog overlay: write to the shared relation ~S" relation))))
+
 (defun %raw-model-add (st fact)
+  (%writable st (car fact))
   (%rtab-insert (or (gethash (car fact) (dstate-rels st))
                     (setf (gethash (car fact) (dstate-rels st)) (make-rtab)))
                 fact))
 
 (defun %raw-model-remove (st fact)
+  (%writable st (car fact))
   (let ((tab (gethash (car fact) (dstate-rels st))))
     (when tab
       (remhash fact (rtab-all tab))
@@ -283,6 +316,14 @@ Buckets start small (P6)."
                    (remhash fact bucket)
                    (when (zerop (hash-table-count bucket))
                      (remhash key (rtab-index tab)))))))))
+
+(defmacro %publish (place value)
+  "(SETF PLACE VALUE) for a cache other threads may read (README, Threads):
+VALUE is fully built before it becomes visible. A write barrier on SBCL
+(weakly ordered CPUs); elsewhere a plain SETF."
+  `(progn
+     #+sbcl (sb-thread:barrier (:write))
+     (setf ,place ,value)))
 
 (defun %log (st op fact)
   (let ((log (dstate-log st)))
@@ -383,6 +424,8 @@ new CRULEs."
       (setf (dstate-rules st) all (dstate-normal st) normal (dstate-next st) next
             (dstate-strata st) vector (dstate-stratum-of st) stratum-of
             (dstate-readers st) readers (dstate-neg-readers st) neg-readers))
+    ;; Compiled now, not on first use: reads must not write shared state.
+    (dolist (cr new) (%crule-compiled cr))
     new))
 
 ;;; ------------------------------------------------------------------
@@ -741,8 +784,7 @@ negation stays in the body, so it is still checked in VIEW."
                                 (lambda (env)
                                   (charge-budget meter)
                                   (setf (gethash (%head cr env) next) t))))))))
-      (let ((retracted (loop for f being the hash-keys of (dstate-base state)
-                             unless (gethash f next) collect f))
+      (let ((retracted (remove-if (lambda (f) (gethash f next)) (%base-list state)))
             (asserted (loop for f being the hash-keys of next
                             unless (base-p state f) collect f)))
         (dolist (f retracted) (base-remove state f))
@@ -770,7 +812,66 @@ negation stays in the body, so it is still checked in VIEW."
               nconc (facts-of tab)))))
 
 (defmethod backend-base-facts ((backend datalog-backend) state)
-  (loop for f being the hash-keys of (dstate-base state) collect f))
+  (%base-list state))
+
+;;; ------------------------------------------------------------------
+;;; :ASSUME (logic-protocol 0.3, BACKEND-ASSUME). An overlay is a DSTATE that
+;;; shares the parent's rule slots (never mutated, I3), reads the parent's
+;;; BASE through PARENT-BASE and keeps its own BASE for the assumed facts,
+;;; and has its own RELS table: the RTAB of every relation a write can reach
+;;; (the assumed facts' relations and, transitively, the heads of the rules
+;;; that read them, positively or under NOT) is a private copy; every other
+;;; RTAB is the parent's, listed in SHARED, and %WRITABLE refuses a write to
+;;; it. The overlay is then maintained by the ordinary BACKEND-UPDATE. The
+;;; parent is only read, so many threads may assume on one state at once.
+
+(defun %copy-rtab (tab)
+  (let ((copy (%make-small-rtab)))
+    (maphash (lambda (f v) (declare (ignore v)) (%rtab-insert copy f)) (rtab-all tab))
+    copy))
+
+(defun %reach (st relations)
+  "RELATIONS (a list) and every relation whose rules read one of them,
+transitively: an EQ set."
+  (let ((seen (make-hash-table :test 'eq :size +small-table-size+))
+        (work (copy-list relations)))
+    (loop while work
+          do (let ((r (pop work)))
+               (unless (gethash r seen)
+                 (setf (gethash r seen) t)
+                 (dolist (table (list (dstate-readers st) (dstate-neg-readers st)))
+                   (dolist (entry (gethash r table))
+                     (push (car (crule-head (first entry))) work))))))
+    seen))
+
+(defun %overlay (st facts)
+  "An overlay over ST ready to take FACTS as base facts."
+  (let ((reach (%reach st (remove-duplicates (mapcar #'car facts))))
+        (overlay (make-dstate))
+        (shared (make-hash-table :test 'eq)))
+    (setf (dstate-base overlay) (make-hash-table :test 'equal :size +small-table-size+)
+          (dstate-parent-base overlay) (dstate-base st)
+          (dstate-rels overlay) (make-hash-table :test 'eq)
+          (dstate-shared overlay) shared)
+    (%restore-rule-slots overlay (%rule-slots st))
+    (maphash (lambda (relation tab)
+               (if (gethash relation reach)
+                   (setf (gethash relation (dstate-rels overlay)) (%copy-rtab tab))
+                   (setf (gethash relation (dstate-rels overlay)) tab
+                         (gethash relation shared) t)))
+             (dstate-rels st))
+    overlay))
+
+(defmethod backend-assume ((backend datalog-backend) state rules facts meter)
+  (declare (ignore rules))
+  (when (dstate-parent-base state)
+    (error "Datalog: BACKEND-ASSUME on an overlay"))
+  (let ((new (remove-if (lambda (f) (base-p state f)) facts)))
+    (if (null new)
+        state
+        (let ((overlay (%overlay state new)))
+          (backend-update backend overlay new '() meter)
+          overlay))))
 
 ;;; ------------------------------------------------------------------
 ;;; Explain (unbudgeted). Least heights, level by level: base facts 0; a
@@ -779,7 +880,7 @@ negation stays in the body, so it is still checked in VIEW."
 
 (defun %compute-heights (st)
   (let ((heights (make-hash-table :test 'equal)))
-    (maphash (lambda (f v) (declare (ignore v)) (setf (gethash f heights) 0)) (dstate-base st))
+    (%map-base (lambda (f) (setf (gethash f heights) 0)) st)
     (let ((*heights* heights))
       (loop for k from 1
             do (let ((fresh '()))
@@ -794,7 +895,7 @@ negation stays in the body, so it is still checked in VIEW."
 
 (defun %heights (st)
   (or (dstate-heights st)
-      (setf (dstate-heights st) (%compute-heights st))))
+      (%publish (dstate-heights st) (%compute-heights st))))
 
 (defun %facts< (a b)
   "Lexicographic FACT< on two lists of facts of the same length."
@@ -1099,9 +1200,10 @@ variables bound (re-derive). Reads the rule only (E2)."
     comp))
 
 (defun %crule-compiled (crule)
-  "CRULE's compiled form, made on first use and kept on the CRULE."
+  "CRULE's compiled form, kept on the CRULE. %INSTALL-RULES makes it, so
+reads never write it."
   (or (crule-compiled crule)
-      (setf (crule-compiled crule) (%compile-crule crule))))
+      (%publish (crule-compiled crule) (%compile-crule crule))))
 
 ;;; P2. Plans.
 
@@ -1895,7 +1997,9 @@ WITH-TRANSACTION). A base fact needs none: %PROVE gives it its base proof."
           ((and cache (gethash (car fact) (car cache)))
            (cdr cache))
           (t (let ((cone (%positive-cone st (car fact) (and cache (car cache)))))
-               (cdr (setf (dstate-cone st) (cons cone (%cone-heights st cone)))))))))
+               (let ((cache (cons cone (%cone-heights st cone))))
+                 (%publish (dstate-cone st) cache)
+                 (cdr cache)))))))
 
 (unless *logic-backend*
   (setf *logic-backend* (make-datalog-backend)))

@@ -9,6 +9,8 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+Since 0.3.0 a query with `:assume` reads a copy-on-write overlay (`backend-assume`): only the relations the assumed facts reach are copied, and the program's state is never written. Reads write no shared state (rules compile when added, EXPLAIN caches are published whole), so many threads can query one program at once while nobody writes it.
+
 Since 0.2.0 the default evaluator compiles each rule once (numbered variables, vector environments, precomputed join plans), orders joins by the size of what each atom reads, maintains a stratum set-at-a-time when a change is large compared with the relations it touches, indexes the old view that deletions read, and computes EXPLAIN heights semi-naively over the explained relation's dependencies only. So loading facts into a program that already has its rules costs about what adding the rules afterwards costs, and a bulk retraction about what the matching assertion costs. The 0.1.0 evaluator stays available internally as the oracle that the new one is tested against; the API does not change.
 
 Tests: the test-op runs logic-protocol's own tests, logic-protocol's backend conformance suite on this backend, and this repo's Datalog-specific tests: incremental cost, equivalence of the two evaluators on random programs (model, deltas, proofs), and benchmarks with generous ratio bounds.
