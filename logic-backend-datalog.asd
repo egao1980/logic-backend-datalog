@@ -1,5 +1,5 @@
 (defsystem "logic-backend-datalog"
-  :version "0.4.2"
+  :version "0.4.3"
   :description "Pure-Lisp Datalog backend for logic-protocol: semi-naive, incremental (DRed), stratified negation, time steps"
   :author "egao1980"
   :license "MIT"
@@ -10,10 +10,20 @@
                (:file "backend"))
   :in-order-to ((test-op (test-op "logic-backend-datalog/tests"))))
 
+(defsystem "logic-backend-datalog/spec"
+  :description "The DRed model (tests/spec/dred.lisp): a spec-protocol DEFSPEC of the incremental maintenance, emitted to Quint as tests/spec/Dred.qnt"
+  :depends-on ((:version "spec-protocol" "0.1.1"))
+  :pathname "tests/spec"
+  :serial t
+  :components ((:file "package")
+               (:file "dred")))
+
 (defsystem "logic-backend-datalog/tests"
   :description "logic-protocol's own tests and conformance suite on this backend, plus Datalog-specific tests: incremental cost, :AUTO = :REFERENCE equivalence, benchmarks"
   :depends-on ("logic-backend-datalog" "logic-protocol/tests" "logic-protocol/conformance"
-               "bordeaux-threads" (:version "rove" "0.11.1"))
+               "bordeaux-threads" (:version "rove" "0.11.1")
+               "logic-backend-datalog/spec" (:version "spec-backend-quint" "0.1.1")
+               "process-backend-uiop" "json-backend-jzon")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -22,7 +32,8 @@
                (:file "incremental-cost-test")
                (:file "equivalence-test")
                (:file "perf-test")
-               (:file "concurrency-test"))
+               (:file "concurrency-test")
+               (:file "spec-test"))
   :perform (test-op (o c)
              ;; One verdict for the slice: the protocol's tests (mock
              ;; backend), the conformance suite on this backend, this
