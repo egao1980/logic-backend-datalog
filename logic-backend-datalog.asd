@@ -1,5 +1,5 @@
 (defsystem "logic-backend-datalog"
-  :version "0.4.3"
+  :version "0.5.0"
   :description "Pure-Lisp Datalog backend for logic-protocol: semi-naive, incremental (DRed), stratified negation, time steps"
   :author "egao1980"
   :license "MIT"
@@ -18,11 +18,19 @@
   :components ((:file "package")
                (:file "dred")))
 
+;;; 0.5.0: the DRed model's trace replay on this backend (public; was
+;;; internal to the tests, logic-backend-datalog#16).
+(defsystem "logic-backend-datalog/replay"
+  :depends-on ("logic-backend-datalog" "logic-backend-datalog/spec"
+               (:version "spec-protocol" "0.1.1") "json-backend-jzon")
+  :pathname "src"
+  :components ((:file "replay")))
+
 (defsystem "logic-backend-datalog/tests"
   :description "logic-protocol's own tests and conformance suite on this backend, plus Datalog-specific tests: incremental cost, :AUTO = :REFERENCE equivalence, benchmarks"
   :depends-on ("logic-backend-datalog" "logic-protocol/tests" "logic-protocol/conformance"
                "bordeaux-threads" (:version "rove" "0.11.1")
-               "logic-backend-datalog/spec" (:version "spec-backend-quint" "0.1.1")
+               "logic-backend-datalog/spec" "logic-backend-datalog/replay" (:version "spec-backend-quint" "0.1.1")
                "process-backend-uiop" "json-backend-jzon")
   :pathname "tests"
   :serial t

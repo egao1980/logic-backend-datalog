@@ -83,21 +83,25 @@ negations (a second and a third stratum)."
     (query program '(and (big ?x ?y) (mid ?y ?z) (small ?x)) :budget :unlimited)))
 
 (deftest bench-large-unbound-first-atom
+  ;; Issue #15: both sides are the median of 7 runs of the same work (ADD-RULE
+  ;; then ten queries) on a fresh program; one reference sample was noisy.
   (let* ((facts (join-facts))
          (ref-p (with-strategy (:reference) (make-program :facts facts :budget :unlimited)))
-         (auto-p (with-strategy (:auto) (make-program :facts facts :budget :unlimited)))
-         (reference (with-strategy (:reference) (seconds (lambda () (join-work ref-p)))))
-         (auto (with-strategy (:auto)
-                 (+ (seconds (lambda () (add-rule auto-p *join-rule* :budget :unlimited)))
-                    (best-seconds 3 (lambda ()
-                                      (dotimes (i 10)
-                                        (query auto-p '(and (big ?x ?y) (mid ?y ?z) (small ?x))
-                                               :budget :unlimited))))))))
-    (report "big x mid x small" "reference" reference "auto" auto)
-    (ok (equal (program-facts ref-p :relation 'hit) (program-facts auto-p :relation 'hit)))
-    (ok (= (length (program-facts ref-p :relation 'hit)) 100))
-    (ok (at-least-times-faster-p reference auto 5)
-        "the join starts from the small table, at least 5x faster")))
+         (auto-p (with-strategy (:auto) (make-program :facts facts :budget :unlimited))))
+    (flet ((side (strategy)
+             (with-strategy (strategy)
+               (median-seconds 7
+                               (lambda () (make-program :facts facts :budget :unlimited))
+                               #'join-work))))
+      (with-strategy (:reference) (join-work ref-p))
+      (with-strategy (:auto) (join-work auto-p))
+      (let ((reference (side :reference))
+            (auto (side :auto)))
+        (report "big x mid x small (median of 7)" "reference" reference "auto" auto)
+        (ok (equal (program-facts ref-p :relation 'hit) (program-facts auto-p :relation 'hit)))
+        (ok (= (length (program-facts ref-p :relation 'hit)) 100))
+        (ok (at-least-times-faster-p reference auto 5)
+            "the join starts from the small table, at least 5x faster")))))
 
 ;;; EXPLAIN of a height-4 fact in a 20-rule program, after a write (so
 ;;; nothing is cached).
