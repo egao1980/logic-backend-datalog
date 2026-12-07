@@ -98,6 +98,15 @@ at least this much slack."
 (defun best-seconds (runs thunk)
   (loop repeat runs minimize (seconds thunk)))
 
+(defun median-seconds (runs setup work)
+  "The median over RUNS of the seconds WORK takes on a fresh (funcall SETUP),
+SETUP untimed (issue #15: one sample per side was noisy on CI)."
+  (let ((times (sort (loop repeat runs
+                           collect (let ((x (funcall setup)))
+                                     (seconds (lambda () (funcall work x)))))
+                     #'<)))
+    (nth (floor runs 2) times)))
+
 (defun report (name &rest pairs)
   "Print one benchmark line: NAME, then label / seconds pairs."
   (format t "~&  [bench] ~A:~{ ~A ~,4Fs~^,~}~%" name pairs)

@@ -9,6 +9,13 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.5.0 makes the DRed trace replay public (#16): `logic-backend-datalog/replay` exports `dred-driver` (an MBT driver whose SUT is a program of this backend), `dred-trace-files` / `read-dred-traces` (the 12 frozen traces), `broken-trace-file` / `read-broken-trace` (the no-re-derive trace, which diverges at state 5), `replay-dred-trace` and `replay-dred-traces` (`:strategy :auto | :reference`, `:regime :default | :always | :never`; a divergence signals `spec-conformance-divergence`). The join-order benchmark compares medians of 7 runs on both sides (#15).
+
+```lisp
+(asdf:load-system "logic-backend-datalog/replay")
+(logic-backend-datalog/replay:replay-dred-traces :strategy :reference) ; => 12
+```
+
 0.4.3 adds a formal model of the incremental maintenance (#10, verification epic egao1980/cl-stack#615). `tests/spec/dred.lisp` is a spec-protocol `defspec` of DRed with stratified negation: one program over the constants 1..3 with transitive closure (a cycle and a chord), mutual recursion, a fact with two derivations, negation over lower strata, two rule groups added later and `:next` rules. Actions `update`, `add-rules`, `tick`, each run as over-delete, re-derive, insert, stratum by stratum. Invariants: the model is the least model computed from scratch, the delta is the net change, every fact has a derivation, a fact that loses one derivation but keeps another survives. `tests/spec/Dred.qnt` is the emitted Quint. The test-op replays 12 frozen `quint run --mbt` traces (240 steps) on this backend under `:reference` and under `:auto` in every threshold regime, checks that a trace of a broken model (no re-derive) diverges, and simulates and replays fresh traces when quint is installed. No code change.
 
 Model checking runs locally (JDK 17+). TLC explores every reachable state of the bounded model: 36,124 distinct states, 1.56M transitions, no invariant violated (quint 0.33, 4 workers, 13.5 min):

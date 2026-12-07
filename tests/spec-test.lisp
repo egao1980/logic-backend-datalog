@@ -33,99 +33,20 @@
            (n (read-sequence text in)))
       (remove #\Return (subseq text 0 n)))))
 
+;;; The driver is public since 0.5.0: logic-backend-datalog/replay
+;;; (src/replay.lisp). REPLAY here returns the first divergence as data.
+
 (defun frozen-traces ()
-  (mapcar #'spec-protocol.itf:read-itf
-          (sort (directory (merge-pathnames "traces/dred_*.itf.json" *spec-directory*))
-                #'string< :key #'namestring)))
-
-;;; Model values <-> logic-protocol forms. A fact is ("rel" a1 a2), a2 = 0
-;;; for a unary relation; in rules, -1 -2 -3 are ?x ?y ?z.
-
-(defun spec-relation (name)
-  (intern (string-upcase name) '#:logic-backend-datalog/tests))
-
-(defun spec-term (v)
-  (case v (-1 '?x) (-2 '?y) (-3 '?z) (t v)))
-
-(defun spec-atom (tuple)
-  (destructuring-bind (rel a1 a2) tuple
-    (if (eql a2 0)
-        (list (spec-relation rel) (spec-term a1))
-        (list (spec-relation rel) (spec-term a1) (spec-term a2)))))
-
-(defun atom-spec (fact)
-  (destructuring-bind (rel a1 &optional (a2 0)) fact
-    (list (string-downcase (symbol-name rel)) a1 a2)))
-
-(defun facts-set (facts)
-  (apply #'spec-protocol:make-set (mapcar #'atom-spec facts)))
-
-(defun set-atoms (set)
-  "The facts of a model set, sorted so the calls are reproducible."
-  (sort (mapcar #'spec-atom (spec-protocol:set-elements set)) #'string< :key #'prin1-to-string))
-
-(defun spec-rule-form (rule)
-  (let* ((head (spec-atom (spec-protocol:rec-field rule :head)))
-         (pos (set-atoms (spec-protocol:rec-field rule :pos)))
-         (neg (set-atoms (spec-protocol:rec-field rule :neg)))
-         (body (append pos (mapcar (lambda (a) (list 'not a)) neg))))
-    `(rule ,(if (minusp (spec-protocol:rec-field rule :group)) `(next ,head) head) :- ,@body)))
+  (logic-backend-datalog/replay:read-dred-traces))
 
 (defun group-rules (&rest groups)
-  "The model's rules of GROUPS as logic-protocol forms, in a fixed order."
-  (sort (loop for r in (spec-protocol:set-elements (logic-backend-datalog/spec:rules))
-              when (member (spec-protocol:rec-field r :group) groups)
-                collect (spec-rule-form r))
-        #'string< :key #'prin1-to-string))
-
-;;; The driver: the SUT is a program on this backend.
-
-(defstruct dred-sut program groups (delta (make-delta)))
-
-(defclass dred-driver (spec-protocol.mbt:mbt-driver) ())
-
-(defmethod spec-protocol.mbt:mbt-init ((d dred-driver) state)
-  (let ((groups (spec-protocol:set-elements (spec-protocol.itf:state-value state "groups"))))
-    (make-dred-sut
-     :groups groups
-     :program (make-program :backend (make-datalog-backend)
-                            :rules (apply #'group-rules 0 -1 groups)
-                            :facts (set-atoms (spec-protocol.itf:state-value state "base"))
-                            :budget :unlimited))))
-
-(defun trace-pick (picks name)
-  (let ((cell (assoc name picks)))
-    (unless cell (error "trace has no pick ~S" name))
-    (cdr cell)))
-
-(defmethod spec-protocol.mbt:mbt-apply ((d dred-driver) sut action picks state)
-  (declare (ignore state))
-  (let ((p (dred-sut-program sut)))
-    (setf (dred-sut-delta sut)
-          (cond ((string= action "update")
-                 (update p :assert (set-atoms (trace-pick picks :assert-set))
-                           :retract (set-atoms (trace-pick picks :retract-set))
-                           :budget :unlimited))
-                ((string= action "addRules")
-                 (let ((g (trace-pick picks :group)))
-                   (push g (dred-sut-groups sut))
-                   (add-rules p (group-rules g) :budget :unlimited)))
-                ((string= action "tick") (tick p :budget :unlimited))
-                (t (error "unmapped action ~A" action))))))
-
-(defmethod spec-protocol.mbt:mbt-observe ((d dred-driver) sut)
-  (let ((p (dred-sut-program sut))
-        (delta (dred-sut-delta sut)))
-    `(("base" . ,(facts-set (program-base-facts p)))
-      ("groups" . ,(apply #'spec-protocol:make-set (dred-sut-groups sut)))
-      ("model" . ,(facts-set (program-facts p)))
-      ("deltaAdded" . ,(facts-set (delta-added delta)))
-      ("deltaRemoved" . ,(facts-set (delta-removed delta))))))
+  (apply #'logic-backend-datalog/replay:group-rules groups))
 
 (defun replay (trace)
-  "Replay TRACE on a fresh program; :OK, or the first divergence as
-(STEP ACTION VARIABLE)."
-  (handler-case (nth-value 1 (spec-protocol.mbt:replay-trace (make-instance 'dred-driver) trace))
+  "Replay TRACE on a fresh program under the current evaluator; :OK, or the
+first divergence as (STEP ACTION VARIABLE)."
+  (handler-case (nth-value 1 (spec-protocol.mbt:replay-trace
+                              (make-instance 'logic-backend-datalog/replay:dred-driver) trace))
     (spec-protocol:spec-conformance-divergence (c)
       (list (spec-protocol:divergence-step-index c)
             (spec-protocol:divergence-action c)
@@ -197,3 +118,23 @@
                       (spec-protocol:result-seed result)))))
       (skip "quint not installed")))
 
+
+;;; 0.5.0 (logic-backend-datalog#16): the public replay entry points
+(deftest dred-public-replay
+  (let ((traces (logic-backend-datalog/replay:read-dred-traces)))
+    (ok (= 12 (length (logic-backend-datalog/replay:dred-trace-files))))
+    (ok (= 12 (logic-backend-datalog/replay:replay-dred-traces :traces traces)) ":auto")
+    (ok (= 12 (logic-backend-datalog/replay:replay-dred-traces :traces traces :strategy :reference))
+        ":reference")
+    (ok (= 12 (logic-backend-datalog/replay:replay-dred-traces :traces traces :regime :never))
+        ":auto, every phase per fact"))
+  (let ((index nil))
+    (ok (eq :aborted
+            (handler-bind ((spec-protocol:spec-conformance-divergence
+                             (lambda (c)
+                               (setf index (spec-protocol:divergence-step-index c))
+                               (invoke-restart 'spec-protocol:abort-trace))))
+              (logic-backend-datalog/replay:replay-dred-trace
+               (logic-backend-datalog/replay:read-broken-trace))))
+        "the broken model's trace diverges")
+    (ok (eql 5 index) "at state 5")))
