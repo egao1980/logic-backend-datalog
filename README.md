@@ -9,6 +9,17 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.4.3 adds a formal model of the incremental maintenance (#10, verification epic egao1980/cl-stack#615). `tests/spec/dred.lisp` is a spec-protocol `defspec` of DRed with stratified negation: one program over the constants 1..3 with transitive closure (a cycle and a chord), mutual recursion, a fact with two derivations, negation over lower strata, two rule groups added later and `:next` rules. Actions `update`, `add-rules`, `tick`, each run as over-delete, re-derive, insert, stratum by stratum. Invariants: the model is the least model computed from scratch, the delta is the net change, every fact has a derivation, a fact that loses one derivation but keeps another survives. `tests/spec/Dred.qnt` is the emitted Quint. The test-op replays 12 frozen `quint run --mbt` traces (240 steps) on this backend under `:reference` and under `:auto` in every threshold regime, checks that a trace of a broken model (no re-derive) diverges, and simulates and replays fresh traces when quint is installed. No code change.
+
+Model checking runs locally (JDK 17+). TLC explores every reachable state of the bounded model: 36,124 distinct states, 1.56M transitions, no invariant violated (quint 0.33, 4 workers, 13.5 min):
+
+```sh
+quint verify tests/spec/Dred.qnt --backend tlc \
+  --invariants modelIsLeastModel modelIsClosed deltaIsNetChange everyFactSupported secondDerivationSurvives
+```
+
+Apalache (`quint verify` without `--backend tlc`) runs out of a 6 GB heap even at `--max-steps 1`: the symbolic encoding of the grounded fixpoints is too large. TLC covers the bounded model in full instead.
+
 0.4.2 runs the conformance suite of logic-protocol 0.5.0: every test that builds a program ends with `check-model`, an independent model, proof and why-not checker (logic-protocol#13). No code change.
 
 0.4.1 fixes concurrent reads (#11): compiled join plans kept per rule shared their lookup keys between threads, so a negated literal could be checked against another thread's fact (`:assume` answers through `not` were sometimes the unassumed model). Each plan run now fills its own keys. Needs logic-protocol 0.4.1 (its conformance suite gains the concurrent `:assume` + `not` test).
