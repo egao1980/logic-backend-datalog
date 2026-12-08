@@ -522,7 +522,7 @@ ATOM under ENV (the caller unifies)."
 
 (defun %builtin-holds (name a b)
   (flet ((compare (int-fn str-fn)
-           (cond ((and (integerp a) (integerp b)) (and (funcall int-fn a b) t))
+           (cond ((and (rationalp a) (rationalp b)) (and (funcall int-fn a b) t))
                  ((and (stringp a) (stringp b)) (and (funcall str-fn a b) t))
                  (t nil))))
     (cond ((string= name "=") (equal a b))

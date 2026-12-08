@@ -9,6 +9,8 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.6.0 runs logic-protocol 0.6.0 (real numbers, logic-protocol#18): `<`, `<=`, `>`, `>=` compare any two rationals, integers and ratios mixed, so a threshold such as `(>= ?p 9/10)` or one written as a float (`0.9d0`, read exactly as a rational by the protocol) works. The conformance suite adds `real-test`.
+
 0.5.0 makes the DRed trace replay public (#16): `logic-backend-datalog/replay` exports `dred-driver` (an MBT driver whose SUT is a program of this backend), `dred-trace-files` / `read-dred-traces` (the 12 frozen traces), `broken-trace-file` / `read-broken-trace` (the no-re-derive trace, which diverges at state 5), `replay-dred-trace` and `replay-dred-traces` (`:strategy :auto | :reference`, `:regime :default | :always | :never`; a divergence signals `spec-conformance-divergence`). The join-order benchmark compares medians of 7 runs on both sides (#15).
 
 ```lisp
