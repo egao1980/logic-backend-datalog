@@ -1,7 +1,7 @@
 (defsystem "logic-backend-datalog"
   :version "0.6.0"
   :description "Pure-Lisp Datalog backend for logic-protocol: semi-naive, incremental (DRed), stratified negation, time steps"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "logic-protocol" "0.6.0"))
   :serial t
