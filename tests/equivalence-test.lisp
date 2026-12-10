@@ -284,7 +284,9 @@ difference."
     (ok (member :insert always :key #'second))))
 
 (deftest default-thresholds-choose-by-size
+  ;; The incremental path: no fresh load (P7) for the first, bulk, update.
   (with-strategy (:auto)
+   (with-fresh-load (nil)
     (let* ((p (make-program :rules *mode-rules* :budget :unlimited))
            (edges (remove 'edge (mode-facts) :key #'car :test-not #'eq))
            (load (collecting-modes (m) (update p :assert (mode-facts) :budget :unlimited)))
@@ -294,7 +296,7 @@ difference."
       (ok (member '(0 :insert :per-fact) one :test #'equal) "one fact into a large relation is per fact")
       (ok (notany (lambda (m) (eq (third m) :set-at-a-time)) one))
       (ok (member '(0 :over-delete :set-at-a-time) bulk-retract :test #'equal)
-          "retracting a whole relation over-deletes set-at-a-time"))))
+          "retracting a whole relation over-deletes set-at-a-time")))))
 
 (deftest reference-reports-no-modes
   (ok (null (with-strategy (:reference) (collecting-modes (m) (mode-run))))

@@ -40,6 +40,8 @@
                (:file "incremental-cost-test")
                (:file "equivalence-test")
                (:file "perf-test")
+               (:file "year-model-test")
+               (:file "fresh-load-test")
                (:file "concurrency-test")
                (:file "spec-test"))
   :perform (test-op (o c)

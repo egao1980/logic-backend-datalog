@@ -237,15 +237,73 @@ for every stratum phase whose input delta is not empty: PHASE :OVER-DELETE or
 ;;;     slots, so a rollback replays the undo log and restores the slots.
 
 (defconstant +small-table-size+ 4
-  "The initial :SIZE of an index bucket and of every table made per delta,
-round or level (P6).")
+  "The initial :SIZE of every table made per delta, round or level (P6).")
 
-(defstruct (rtab (:constructor make-rtab ())
-                 (:constructor %make-small-rtab
-                     (&aux (all (make-hash-table :test 'equal :size +small-table-size+))
-                           (index (make-hash-table :test 'equal :size +small-table-size+)))))
-  (all (make-hash-table :test 'equal))     ; fact -> T
-  (index (make-hash-table :test 'equal)))  ; (POSITION . VALUE) -> fact set
+(defconstant +bucket-list-limit+ 16
+  "An index bucket is a list of facts up to this many, then an EQUAL hash
+table (P6).")
+
+(defstruct (rtab (:constructor %make-rtab (all)))
+  (all nil :type hash-table)            ; fact -> T
+  (index #() :type simple-vector))      ; per argument position: NIL or an EQUAL table value -> bucket
+
+(defun make-rtab (&optional size)
+  "An empty RTAB; SIZE, when known, presizes its ALL table."
+  (%make-rtab (if size
+                  (make-hash-table :test 'equal :size (max size +small-table-size+))
+                  (make-hash-table :test 'equal))))
+
+(defun %make-small-rtab ()
+  (make-rtab +small-table-size+))
+
+;;; A bucket (the facts of an RTAB with one value at one position) is a
+;;; list of facts while small, else an EQUAL hash table fact -> T. A
+;;; missing bucket is NIL: no fact.
+
+(declaim (inline %bucket-count))
+(defun %bucket-count (bucket)
+  (if (listp bucket) (length bucket) (hash-table-count bucket)))
+
+(defmacro %do-facts ((var set) &body body)
+  "Run BODY with VAR on each fact of SET: an RTAB's ALL table or a bucket."
+  (let ((s (gensym "SET")) (fn (gensym "FN")) (v (gensym)))
+    `(let ((,s ,set))
+       (flet ((,fn (,var) ,@body))
+         (declare (dynamic-extent #',fn))
+         (if (listp ,s)
+             (dolist (,var ,s) (,fn ,var))
+             (maphash (lambda (,var ,v) (declare (ignore ,v)) (,fn ,var)) ,s))))))
+
+(defun %bucket-add (table arg fact)
+  "Add FACT to the bucket of ARG in TABLE (one position's value table)."
+  (let ((bucket (gethash arg table)))
+    (cond ((hash-table-p bucket) (setf (gethash fact bucket) t))
+          ((nthcdr +bucket-list-limit+ bucket)
+           (let ((h (make-hash-table :test 'equal :size (* 2 +bucket-list-limit+))))
+             (dolist (f bucket) (setf (gethash f h) t))
+             (setf (gethash fact h) t
+                   (gethash arg table) h)))
+          (t (setf (gethash arg table) (cons fact bucket))))))
+
+(defun %build-position (tab pos)
+  "TAB's value table for argument position POS, built from its ALL table and
+published (P6: built on first use). Reads may build one at the same time
+on a shared state: each builds its own complete table and the last one
+stays, so any table a reader holds is right."
+  (let ((table (make-hash-table :test 'equal)))
+    (%do-facts (f (rtab-all tab))
+      (let ((tail (nthcdr pos (cdr f))))
+        (when (consp tail)
+          (%bucket-add table (car tail) f))))
+    #+sbcl (sb-thread:barrier (:write))
+    (setf (svref (rtab-index tab) pos) table)))
+
+(defun %rtab-bucket (tab pos value)
+  "The bucket of VALUE at position POS of TAB, or NIL (no such fact)."
+  (let ((index (rtab-index tab)))
+    (and (< pos (length index))
+         (let ((table (or (svref index pos) (%build-position tab pos))))
+           (values (gethash value table))))))
 
 (defstruct (crule (:constructor %make-crule (rule kind head body)))
   rule kind head body
@@ -295,17 +353,23 @@ round or level (P6).")
     facts))
 
 (defun %rtab-insert (tab fact)
-  "Add FACT to TAB's ALL table and to the bucket of each of its arguments.
-Buckets start small (P6)."
-  (setf (gethash fact (rtab-all tab)) t)
-  (loop for arg in (cdr fact)
-        for pos from 0
-        do (let ((key (cons pos arg)))
-             (setf (gethash fact (or (gethash key (rtab-index tab))
-                                     (setf (gethash key (rtab-index tab))
-                                           (make-hash-table :test 'equal
-                                                            :size +small-table-size+))))
-                   t))))
+  "Add FACT to TAB's ALL table and to its bucket at each position whose
+value table is built (nothing when it is there already)."
+  (let* ((all (rtab-all tab))
+         (n (hash-table-count all)))
+    (setf (gethash fact all) t)
+    (when (> (hash-table-count all) n)
+      (let ((index (rtab-index tab)))
+        (loop for arg in (cdr fact)
+              for pos of-type fixnum from 0
+              do (when (>= pos (length index))
+                   (let ((new (make-array (1+ pos) :initial-element nil)))
+                     (replace new index)
+                     (setf (rtab-index tab) new
+                           index new)))
+                 (let ((table (svref index pos)))
+                   (when table
+                     (%bucket-add table arg fact))))))))
 
 (defun %writable (st relation)
   "An overlay must never write a parent's RTAB (BACKEND-ASSUME copies every
@@ -323,16 +387,20 @@ relation a write can reach up front)."
 (defun %raw-model-remove (st fact)
   (%writable st (car fact))
   (let ((tab (gethash (car fact) (dstate-rels st))))
-    (when tab
-      (remhash fact (rtab-all tab))
+    (when (and tab (remhash fact (rtab-all tab)))
       (loop for arg in (cdr fact)
-            for pos from 0
-            do (let* ((key (cons pos arg))
-                      (bucket (gethash key (rtab-index tab))))
-                 (when bucket
-                   (remhash fact bucket)
-                   (when (zerop (hash-table-count bucket))
-                     (remhash key (rtab-index tab)))))))))
+            for pos of-type fixnum from 0
+            do (let ((table (svref (rtab-index tab) pos)))
+                 (when table
+                   (let ((bucket (gethash arg table)))
+                     (if (hash-table-p bucket)
+                         (progn (remhash fact bucket)
+                                (when (zerop (hash-table-count bucket))
+                                  (remhash arg table)))
+                         (let ((rest (remove fact bucket :test #'equal :count 1)))
+                           (if rest
+                               (setf (gethash arg table) rest)
+                               (remhash arg table)))))))))))
 
 (defmacro %publish (place value)
   "(SETF PLACE VALUE) for a cache other threads may read (README, Threads):
@@ -540,17 +608,15 @@ ATOM under ENV (the caller unifies)."
             (loop for a in args
                   for pos from 0
                   unless (logic-variable-p a)
-                    do (let ((bucket (gethash (cons pos a) (rtab-index tab))))
+                    do (let ((bucket (%rtab-bucket tab pos a)))
                          (cond ((null bucket) (setf source nil) (return))
-                               ((< (hash-table-count bucket) (hash-table-count source))
+                               ((< (%bucket-count bucket) (%bucket-count source))
                                 (setf source bucket))))))
           (let ((out '()))
             (when source
-              (maphash (lambda (f v)
-                         (declare (ignore v))
-                         (when (or (eq view :new) (%visible-p st f view))
-                           (push f out)))
-                       source))
+              (%do-facts (f source)
+                (when (or (eq view :new) (%visible-p st f view))
+                  (push f out))))
             (when (eq view :old)
               (setf out (nconc (%changed (car atom) :removed) out)))
             out)))))
@@ -870,15 +936,19 @@ call (*CHANGE*)?"
       (%maintain state '() '() (remove :normal new :key #'crule-kind :test-not #'eq) meter))))
 
 (defmethod backend-update ((backend datalog-backend) state assert retract meter)
-  (with-transaction (state)
-    (let* ((in-assert (let ((h (make-hash-table :test 'equal)))
-                        (dolist (f assert h) (setf (gethash f h) t))))
-           (retracted (remove-if-not (lambda (f) (and (base-p state f) (not (gethash f in-assert))))
-                                     retract))
-           (asserted (remove-if (lambda (f) (base-p state f)) assert)))
-      (dolist (f retracted) (base-remove state f))
-      (dolist (f asserted) (base-add state f))
-      (%maintain state retracted asserted '() meter))))
+  (let* ((in-assert (let ((h (make-hash-table :test 'equal :size (max +small-table-size+ (length assert)))))
+                      (dolist (f assert h) (setf (gethash f h) t))))
+         (retracted (remove-if-not (lambda (f) (and (base-p state f) (not (gethash f in-assert))))
+                                   retract))
+         (asserted (remove-if (lambda (f) (base-p state f)) assert))
+         (reach (and (null retracted) asserted (%auto-p)
+                     (%reach state (%relations asserted)))))
+    (if (and reach (%fresh-load-p state asserted reach))
+        (%fresh-update state asserted reach meter)
+        (with-transaction (state)
+          (dolist (f retracted) (base-remove state f))
+          (dolist (f asserted) (base-add state f))
+          (%maintain state retracted asserted '() meter)))))
 
 (defmethod backend-tick ((backend datalog-backend) state meter)
   (with-transaction (state)
@@ -932,8 +1002,8 @@ call (*CHANGE*)?"
 ;;; parent is only read, so many threads may assume on one state at once.
 
 (defun %copy-rtab (tab)
-  (let ((copy (%make-small-rtab)))
-    (maphash (lambda (f v) (declare (ignore v)) (%rtab-insert copy f)) (rtab-all tab))
+  (let ((copy (make-rtab (hash-table-count (rtab-all tab)))))
+    (%do-facts (f (rtab-all tab)) (%rtab-insert copy f))
     copy))
 
 (defun %reach (st relations)
@@ -953,21 +1023,30 @@ transitively: an EQ set."
                      (push (car (crule-head cr)) work))))))
     seen))
 
-(defun %overlay (st facts)
-  "An overlay over ST ready to take FACTS as base facts."
-  (let ((reach (%reach st (remove-duplicates (mapcar #'car facts))))
-        (overlay (make-dstate))
+(defun %relations (facts)
+  "The relations of FACTS, each once."
+  (let ((out '()))
+    (dolist (f facts out)
+      (unless (member (car f) out :test #'eq)
+        (push (car f) out)))))
+
+(defun %overlay (st facts &optional (reach (%reach st (%relations facts))) fresh)
+  "An overlay over ST ready to take FACTS as base facts: the RTABs of REACH
+copied, or, when FRESH, left out (P7 installs new ones)."
+  (let ((overlay (make-dstate))
         (shared (make-hash-table :test 'eq)))
-    (setf (dstate-base overlay) (make-hash-table :test 'equal :size +small-table-size+)
+    (setf (dstate-base overlay) (make-hash-table :test 'equal
+                                                 :size (max +small-table-size+ (length facts)))
           (dstate-parent-base overlay) (dstate-base st)
           (dstate-rels overlay) (make-hash-table :test 'eq)
           (dstate-shared overlay) shared)
     (%restore-rule-slots overlay (%rule-slots st))
     (maphash (lambda (relation tab)
-               (if (gethash relation reach)
-                   (setf (gethash relation (dstate-rels overlay)) (%copy-rtab tab))
-                   (setf (gethash relation (dstate-rels overlay)) tab
-                         (gethash relation shared) t)))
+               (cond ((not (gethash relation reach))
+                      (setf (gethash relation (dstate-rels overlay)) tab
+                            (gethash relation shared) t))
+                     ((not fresh)
+                      (setf (gethash relation (dstate-rels overlay)) (%copy-rtab tab)))))
              (dstate-rels st))
     overlay))
 
@@ -978,9 +1057,16 @@ transitively: an EQ set."
   (let ((new (remove-if (lambda (f) (base-p state f)) facts)))
     (if (null new)
         state
-        (let ((overlay (%overlay state new)))
-          (backend-update backend overlay new '() meter)
-          overlay))))
+        (let ((reach (%reach state (%relations new))))
+          (if (%fresh-load-p state new reach)
+              ;; P7: nothing to undo, the overlay is dropped on an exit.
+              (let ((overlay (%overlay state new reach t))
+                    (parent (dstate-rels state)))
+                (%fresh-load overlay new reach (lambda (r) (gethash r parent)) meter)
+                overlay)
+              (let ((overlay (%overlay state new reach)))
+                (backend-update backend overlay new '() meter)
+                overlay))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Explain (unbudgeted). Least heights, level by level: base facts 0; a
@@ -1253,10 +1339,9 @@ made: there is no undo, and no slot is tested for NIL at run time."
   (source :view)                      ; atoms: :VIEW, (:DELTA . RTAB), (:MINUS . RTAB), (:HEIGHT H . N)
   (target 0 :type fixnum)             ; :BIND, :AGGREGATE: the variable it sets (-1: compare)
   (from 0 :type fixnum)               ; :BIND: the argument (0 or 1) it takes the value of
-  (scratch nil))                      ; :SCAN: a cons for bucket keys; :PROBE and (not ATOM):
-                                      ;   a fact-shaped list. A template only: static plans
-                                      ;   are shared by threads, so %RUN-PLAN fills a copy
-                                      ;   per run (logic-backend-datalog#11)
+  (scratch nil))                      ; :PROBE and (not ATOM): a fact-shaped list. A template
+                                      ;   only: static plans are shared by threads, so
+                                      ;   %RUN-PLAN fills a copy per run (logic-backend-datalog#11)
 
 (declaim (inline %arg %match))
 
@@ -1502,8 +1587,7 @@ against a given fact. Otherwise :PROBE when every argument is known, else
                         :scratch (cons (clit-relation c) (make-list n))))
           (t (%make-pstep :op :scan :clit c :codes codes :source source
                           :keys (coerce (append (nreverse var-keys) (nreverse const-keys))
-                                        'simple-vector)
-                          :scratch (cons 0 nil))))))
+                                        'simple-vector))))))
 
 (defun %filter-step (c bound)
   "The step for C, ready per %READY-P: = with one side unknown binds it;
@@ -1531,13 +1615,12 @@ no fact with one of them."
       0
       (let ((n (hash-table-count (rtab-all tab)))
             (vars (clit-vars c))
-            (consts (clit-consts c))
-            (index (rtab-index tab)))
+            (consts (clit-consts c)))
         (dotimes (i (length vars) n)
           (unless (svref vars i)
-            (let ((b (gethash (cons i (svref consts i)) index)))
+            (let ((b (%rtab-bucket tab i (svref consts i))))
               (if b
-                  (setf n (min n (hash-table-count b)))
+                  (setf n (min n (%bucket-count b)))
                   (return 0))))))))
 
 (defun %source-size (st c source view)
@@ -1606,31 +1689,29 @@ LITERALS with SEED's variables bound."
 
 ;;; The executor.
 
-(defun %bucket (tab step key env)
-  "The smallest candidate table of TAB for STEP under ENV: its ALL table when
+(defun %bucket (tab step env)
+  "The smallest candidate set of TAB for STEP under ENV: its ALL table when
 no position is known, else the smallest bucket of the known positions, NIL
-when one is missing. Stops at a bucket of one fact (P1). KEY is this run's
-copy of STEP's scratch cons."
+when one is missing. Stops at a bucket of one fact (P1)."
   (let ((keys (pstep-keys step)))
     (if (zerop (length keys))
         (rtab-all tab)
         (let* ((c (pstep-clit step))
                (vars (clit-vars c))
                (consts (clit-consts c))
-               (index (rtab-index tab))
                (best nil)
                (best-count 0))
           (dotimes (j (length keys) best)
             (let* ((p (svref keys j))
-                   (v (svref vars p)))
-              (setf (car key) p
-                    (cdr key) (if v (svref env v) (svref consts p)))
-              (let ((b (gethash key index)))
-                (cond ((null b) (return nil))
-                      ((or (null best) (< (hash-table-count b) best-count))
-                       (setf best b
-                             best-count (hash-table-count b))
-                       (when (<= best-count 1) (return best)))))))))))
+                   (v (svref vars p))
+                   (b (%rtab-bucket tab p (if v (svref env v) (svref consts p)))))
+              (if (null b)
+                  (return nil)
+                  (let ((n (%bucket-count b)))
+                    (when (or (null best) (< n best-count))
+                      (setf best b
+                            best-count n)
+                      (when (<= best-count 1) (return best)))))))))))
 
 (defun %test-holds-p (st step scratch env view)
   "Does the filter STEP hold under ENV? A negated atom reads :OLD in VIEW
@@ -1692,14 +1773,14 @@ keeps, and writes no table a step may be reading (E1)."
                ;; those ADDED (a *CHANGE* table) or in EXCLUDE, and keeping
                ;; only those of height <= HEIGHT when it is given.
                (when tab
-                 (let ((bucket (%bucket tab step (svref scratch k) env)))
+                 (let ((bucket (%bucket tab step env)))
                    (when bucket
                      (let* ((c (pstep-clit step))
                             (codes (pstep-codes step))
                             (vars (clit-vars c))
                             (consts (clit-consts c)))
-                       (loop for f being the hash-keys of bucket
-                             do (when (and (or (null added) (not (eq (gethash f added) :added)))
+                       (%do-facts (f bucket)
+                                (when (and (or (null added) (not (eq (gethash f added) :added)))
                                            (or (null exclude) (not (gethash f exclude)))
                                            (or (null height)
                                                (let ((h (gethash f *heights*)))
@@ -2113,6 +2194,126 @@ depend on the mode):
                                   pos neg)))
           (when mode
             (%insert-auto st s old rules (append entered redone) first pos neg mode meter)))))))
+
+;;; P7 FRESH LOAD (0.8.0, logic-backend-datalog#20). An UPDATE that only
+;;; asserts, into a state whose model is small next to the assertion (a
+;;; rules-only program, an empty one, an :ASSUME overlay of either), runs no
+;;; incremental maintenance: the relations the new facts reach (%REACH) are
+;;; rebuilt from scratch, stratum by stratum, semi-naive, into new RTABs,
+;;; with no DRed bookkeeping (no *CHANGE*, no undo log), and the delta is
+;;; the difference between the old and the new RTABs. The result is the same
+;;; stratified fixpoint, so the same model and delta.
+
+(defvar *fresh-load* t
+  "Under :AUTO, may an assertion-only UPDATE rebuild the relations it
+reaches from scratch (P7)? Internal; the equivalence tests also run with
+NIL.")
+
+(defun %fresh-load-p (st facts reach)
+  "Is P7 worth it for asserting FACTS (new base facts, none retracted) into
+ST, REACH being their %REACH: at most as many model facts in REACH as
+there are FACTS?"
+  (and *fresh-load*
+       (%auto-p)
+       facts
+       (let ((budget (length facts))
+             (rels (dstate-rels st)))
+         (loop for r being the hash-keys of reach
+               for tab = (gethash r rels)
+               when tab
+                 do (decf budget (hash-table-count (rtab-all tab)))
+                    (when (minusp budget) (return nil))
+               finally (return t)))))
+
+(defun %fresh-load (st facts reach old meter)
+  "P7: install new RTABs in ST for every relation of REACH, holding the base
+facts there (those of the OLD RTABs, OLD being a function relation -> RTAB
+or NIL, that ST holds as base facts, and FACTS, which are added to ST's
+BASE) and their stratified fixpoint under the rules whose heads are in
+REACH. One charge per fact of FACTS and per derivation. The caller undoes
+it on a non-local exit (the RTABs of OLD and the BASE entries of FACTS)."
+  (let ((rels (dstate-rels st))
+        (*change* nil)
+        (*old-removed* nil)
+        (groups (make-hash-table :test 'eq :size (max +small-table-size+ (hash-table-count reach)))))
+    ;; The base facts of REACH, by relation, FACTS first.
+    (dolist (f facts)
+      (push f (gethash (car f) groups)))
+    (loop for r being the hash-keys of reach
+          for tab = (funcall old r)
+          when tab
+            do (%do-facts (f (rtab-all tab))
+                 (when (base-p st f) (push f (gethash r groups)))))
+    (loop for r being the hash-keys of reach
+          do (let ((group (gethash r groups)))
+               (setf (gethash r rels) (make-rtab (and group (length group))))))
+    (let ((base (dstate-base st)))
+      (dolist (f facts)
+        (charge-budget meter)
+        (setf (gethash f base) t)))
+    (maphash (lambda (r group)
+               (let ((tab (gethash r rels)))
+                 (dolist (f group) (%rtab-insert tab f))))
+             groups)
+    ;; Strata in order; each one's rules, then semi-naive rounds over what
+    ;; the last round added (as the set-at-a-time insert phase, P3).
+    (let ((pending (make-hash-table :test 'equal)))
+      (dotimes (s (length (dstate-strata st)))
+        (let ((rules (remove-if-not (lambda (cr) (gethash (car (crule-head cr)) reach))
+                                    (aref (dstate-strata st) s)))
+              (heads '()))
+          (when rules
+            (flet ((collect (cr)
+                     (let ((head (comp-head (%crule-compiled cr))))
+                       (lambda (env)
+                         (charge-budget meter)
+                         (let ((h (%instantiate head env)))
+                           (unless (or (gethash h pending) (in-model-p st h))
+                             (setf (gethash h pending) t)
+                             (push h heads)))))))
+              (dolist (cr rules)
+                (%solve-all st (%crule-compiled cr) :new (collect cr)))
+              (loop while heads
+                    do (let ((entered heads))
+                         (setf heads '())
+                         (dolist (h entered)
+                           (%rtab-insert (gethash (car h) rels) h))
+                         (let ((deltas (%round-deltas st s entered)))
+                           (when (plusp (hash-table-count deltas))
+                             (dolist (cr rules)
+                               (%join-deltas st cr deltas nil :new (collect cr))))))))))))
+    (setf (dstate-heights st) nil
+          (dstate-cone st) nil)))
+
+(defun %fresh-update (st facts reach meter)
+  "BACKEND-UPDATE by P7 on ST (not an overlay's shared relations: REACH
+holds none), FACTS new base facts. Returns the DELTA."
+  (let* ((rels (dstate-rels st))
+         (saved (loop for r being the hash-keys of reach
+                      collect (cons r (gethash r rels))))
+         (ok nil))
+    (unwind-protect
+         (progn
+           (%fresh-load st facts reach (lambda (r) (cdr (assoc r saved :test #'eq))) meter)
+           (setf ok t))
+      (unless ok
+        (dolist (entry saved)
+          (if (cdr entry)
+              (setf (gethash (car entry) rels) (cdr entry))
+              (remhash (car entry) rels)))
+        (dolist (f facts) (remhash f (dstate-base st)))
+        (setf (dstate-heights st) nil
+              (dstate-cone st) nil)))
+    (let ((added '()) (removed '()))
+      (dolist (entry saved)
+        (let ((new (rtab-all (gethash (car entry) rels)))
+              (old (and (cdr entry) (rtab-all (cdr entry)))))
+          (%do-facts (f new)
+            (unless (and old (gethash f old)) (push f added)))
+          (when old
+            (%do-facts (f old)
+              (unless (gethash f new) (push f removed))))))
+      (make-delta :added added :removed removed))))
 
 ;;; Query and time steps under :AUTO.
 
