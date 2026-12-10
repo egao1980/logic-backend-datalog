@@ -155,7 +155,20 @@
 ;;;   backend may compute heights on demand from the model; it need not store
 ;;;   derivations. Under :AUTO, P5.
 ;;;
-;;; - FEATURES. :STRATIFIED-NEGATION :TIME-STEP :INCREMENTAL. Not :CHOICE,
+;;; - AGGREGATES (0.7.0, logic-protocol 0.7 :AGGREGATES). An aggregate
+;;;   literal is evaluated as a filter once its group variables are bound:
+;;;   its LITs are solved over the model (the relations they read are in
+;;;   lower strata, so final), the distinct local bindings folded, and the
+;;;   result bound or compared. Its LITs read :OLD under :OLD and the model
+;;;   otherwise, as a negation does. Maintenance is per rule: when a
+;;;   relation read inside an aggregate of a rule of stratum S has any net
+;;;   change, the over-delete phase of S takes every derivation of that rule
+;;;   in :OLD, and the insert phase every derivation in :NEW (as for a new
+;;;   rule); DRed's re-derive keeps what still holds. EXPLAIN shows each
+;;;   aggregate as one AGGREGATE-STEP; its witnesses are not premises, so a
+;;;   "first free day" proof is one step deep, not one step per day.
+;;;
+;;; - FEATURES. :STRATIFIED-NEGATION :TIME-STEP :AGGREGATES :INCREMENTAL. Not :CHOICE,
 ;;;   :CONSTRAINT, :WEAK-CONSTRAINTS or :UNSTRATIFIED-NEGATION (those are
 ;;;   logic-backend-asp, L5; WEAK-INSTANCES still grounds weak rules here);
 ;;;   the protocol signals LOGIC-UNSUPPORTED-RULE / LOGIC-UNSTRATIFIABLE for
@@ -178,7 +191,7 @@ negation and Dedalus time steps."))
 (defmethod backend-name ((backend datalog-backend)) :datalog)
 
 (defmethod backend-features ((backend datalog-backend))
-  '(:stratified-negation :time-step :incremental))
+  '(:stratified-negation :time-step :aggregates :incremental))
 
 ;;; ------------------------------------------------------------------
 ;;; The evaluator switch and the set-at-a-time thresholds (PERFORMANCE).
@@ -236,6 +249,7 @@ round or level (P6).")
 
 (defstruct (crule (:constructor %make-crule (rule kind head body)))
   rule kind head body
+  (aggregated '())                      ; relations read inside its aggregates
   (compiled nil))                       ; :AUTO only: %CRULE-COMPILED fills it once
 
 (defstruct (dstate (:constructor make-dstate ()))
@@ -248,6 +262,7 @@ round or level (P6).")
   (stratum-of (make-hash-table :test 'eq)) ; relation -> stratum (absent: 0)
   (readers (make-hash-table :test 'eq))    ; relation -> ((CRULE INDEX STRATUM) ...) positive atoms
   (neg-readers (make-hash-table :test 'eq)) ; relation -> ((CRULE INDEX STRATUM) ...) (not ATOM)
+  (agg-readers (make-hash-table :test 'eq)) ; relation -> CRULEs that read it inside an aggregate
   (log :off)                               ; undo log during a transaction
   (heights nil)                            ; EXPLAIN cache, dropped on every write
   (cone nil)                               ; :AUTO EXPLAIN cache (P5), (COVERED . HEIGHTS), dropped likewise
@@ -370,13 +385,15 @@ VALUE is fully built before it becomes visible. A write barrier on SBCL
 
 (defun %rule-slots (st)
   (list (dstate-rules st) (dstate-normal st) (dstate-next st) (dstate-strata st)
-        (dstate-stratum-of st) (dstate-readers st) (dstate-neg-readers st)))
+        (dstate-stratum-of st) (dstate-readers st) (dstate-neg-readers st)
+        (dstate-agg-readers st)))
 
 (defun %restore-rule-slots (st slots)
-  (destructuring-bind (rules normal next strata stratum-of readers neg-readers) slots
+  (destructuring-bind (rules normal next strata stratum-of readers neg-readers agg-readers) slots
     (setf (dstate-rules st) rules (dstate-normal st) normal (dstate-next st) next
           (dstate-strata st) strata (dstate-stratum-of st) stratum-of
-          (dstate-readers st) readers (dstate-neg-readers st) neg-readers)))
+          (dstate-readers st) readers (dstate-neg-readers st) neg-readers
+          (dstate-agg-readers st) agg-readers)))
 
 (defmacro with-transaction ((st) &body body)
   "Run BODY; on a non-local exit undo every write it made to ST."
@@ -398,10 +415,23 @@ VALUE is fully built before it becomes visible. A write barrier on SBCL
 (defun %not-p (lit)
   (and (consp lit) (symbolp (car lit)) (string= (symbol-name (car lit)) "NOT")))
 
+(defun %aggregated-relations (body)
+  "The relations read inside the aggregates of BODY, each once."
+  (let ((out '()))
+    (dolist (lit body (nreverse out))
+      (when (aggregate-literal-p lit)
+        (dolist (inner (aggregate-body lit))
+          (let ((atom (cond ((logic-atom-p inner) inner)
+                            ((and (%not-p inner) (logic-atom-p (second inner))) (second inner)))))
+            (when atom (pushnew (car atom) out))))))))
+
 (defun %install-rules (st rules)
   "Append RULES to ST with fresh rule slots (strata, readers). Returns the
 new CRULEs."
-  (let* ((new (mapcar (lambda (r) (%make-crule r (rule-kind r) (rule-head r) (rule-body r)))
+  (let* ((new (mapcar (lambda (r)
+                        (let ((cr (%make-crule r (rule-kind r) (rule-head r) (rule-body r))))
+                          (setf (crule-aggregated cr) (%aggregated-relations (rule-body r)))
+                          cr))
                       rules))
          (all (append (dstate-rules st) new))
          (normal (remove :normal all :key #'crule-kind :test-not #'eq))
@@ -409,7 +439,11 @@ new CRULEs."
          (strata (stratify (mapcar #'crule-rule normal)))
          (stratum-of (make-hash-table :test 'eq))
          (readers (make-hash-table :test 'eq))
-         (neg-readers (make-hash-table :test 'eq)))
+         (neg-readers (make-hash-table :test 'eq))
+         (agg-readers (make-hash-table :test 'eq)))
+    (dolist (cr normal)
+      (dolist (r (crule-aggregated cr))
+        (push cr (gethash r agg-readers))))
     (loop for relations in strata
           for s from 0
           do (dolist (r relations) (setf (gethash r stratum-of) s)))
@@ -425,7 +459,8 @@ new CRULEs."
                           (push (list cr i s) (gethash (car (second lit)) neg-readers)))))))
       (setf (dstate-rules st) all (dstate-normal st) normal (dstate-next st) next
             (dstate-strata st) vector (dstate-stratum-of st) stratum-of
-            (dstate-readers st) readers (dstate-neg-readers st) neg-readers))
+            (dstate-readers st) readers (dstate-neg-readers st) neg-readers
+            (dstate-agg-readers st) agg-readers))
     ;; Compiled now, not on first use: reads must not write shared state.
     (dolist (cr new) (%crule-compiled cr))
     new))
@@ -565,11 +600,59 @@ ATOM under ENV (the caller unifies)."
                              (if (eq view :old) :old :new)))))
       (%builtin-holds (symbol-name (car lit)) (%val (second lit) env) (%val (third lit) env))))
 
+(defun %aggregate-inner-variables (lit)
+  "The variables of the aggregate LIT's TERM and LITs, RESULT left out."
+  (remove (aggregate-result lit)
+          (atom-variables (cons (aggregate-term lit) (aggregate-body lit)))))
+
+(defun %aggregate-ready-p (lit lits env)
+  "Is the aggregate LIT (one of LITS, the literals left) ready under ENV:
+every variable of its TERM and LITs that another literal of LITS has is
+bound? The unbound rest occur only here: its locals."
+  (let ((others (atom-variables (remove lit lits :count 1 :test #'eq))))
+    (every (lambda (v) (or (%bound-p v env) (not (member v others))))
+           (%aggregate-inner-variables lit))))
+
+(defun %aggregate-solutions (st lit env view)
+  "The solutions of the aggregate LIT under ENV (its group bound), its LITs
+read in :OLD under VIEW :OLD and in the model otherwise: a list of (VALUE .
+ENV), one per distinct binding of the locals."
+  (let* ((locals (remove-if (lambda (v) (%bound-p v env)) (%aggregate-inner-variables lit)))
+         (term (aggregate-term lit))
+         (seen (make-hash-table :test 'equal :size +small-table-size+))
+         (out '()))
+    (%solve st (aggregate-body lit) env (if (eq view :old) :old :new)
+            (lambda (e)
+              (let ((key (mapcar (lambda (v) (%val v e)) locals)))
+                (unless (gethash key seen)
+                  (setf (gethash key seen) t)
+                  (push (cons (%val term e) e) out)))))
+    out))
+
+(defun %fold (op values)
+  "(values VALUE FOUND): OP (:MIN :MAX :SUM :COUNT) over VALUES, one per
+solution. :MIN and :MAX of nothing are not found; :SUM skips non-rationals."
+  (ecase op
+    (:count (values (length values) t))
+    (:sum (let ((sum 0))
+            (dolist (v values (values sum t))
+              (when (rationalp v) (incf sum v)))))
+    ((:min :max)
+     (if (null values)
+         (values nil nil)
+         (let ((best (first values)))
+           (dolist (v (rest values) (values best t))
+             (when (if (eq op :min) (term< v best) (term< best v))
+               (setf best v))))))))
+
 (defun %pick (lits env)
-  "The literal to evaluate next and how: :FILTER, :BIND or :ATOM."
+  "The literal to evaluate next and how: :FILTER, :BIND, :AGGREGATE or :ATOM."
   (let ((bind nil) (best nil) (best-score -1))
     (dolist (lit lits)
-      (cond ((%not-p lit)
+      (cond ((aggregate-literal-p lit)
+             (when (%aggregate-ready-p lit lits env)
+               (return-from %pick (values lit :aggregate))))
+            ((%not-p lit)
              (when (%ground-in-p (second lit) env) (return-from %pick (values lit :filter))))
             ((builtin-literal-p lit)
              (let ((a (%bound-p (second lit) env)) (b (%bound-p (third lit) env)))
@@ -595,6 +678,14 @@ ATOM under ENV (the caller unifies)."
                      (if (%bound-p a env)
                          (%solve st rest (acons (%val b env) (%val a env) env) view fn)
                          (%solve st rest (acons (%val a env) (%val b env) env) view fn))))
+            (:aggregate
+             (multiple-value-bind (value found)
+                 (%fold (aggregate-operator lit)
+                        (mapcar #'car (%aggregate-solutions st lit env view)))
+               (when found
+                 (let ((r (%val (aggregate-result lit) env)))
+                   (cond ((logic-variable-p r) (%solve st rest (acons r value env) view fn))
+                         ((equal r value) (%solve st rest env view fn)))))))
             (:atom (dolist (f (%candidates st lit env view))
                      (let ((e (%unify-args (cdr lit) (cdr f) env)))
                        (unless (eq e :fail)
@@ -696,7 +787,10 @@ negation stays in the body, so it is still checked in VIEW."
                          ((and (%not-p lit) (logic-atom-p (second lit)))
                           (dolist (g (%changed (car (second lit)) :added))
                             (%solve-from st cr i g :old
-                                         (lambda (env) (charge-budget meter) (od-add (%head cr env)))))))))
+                                         (lambda (env) (charge-budget meter) (od-add (%head cr env))))))))
+          (when (%aggregate-dirty-p cr)
+            (%solve st (crule-body cr) '() :old
+                    (lambda (env) (charge-budget meter) (od-add (%head cr env))))))
         (loop while work
               do (let ((f (pop work)))
                    (dolist (entry (readers f (dstate-readers st)
@@ -737,7 +831,9 @@ negation stays in the body, so it is still checked in VIEW."
                             (%solve-from st cr i g :new (derive cr))))
                          ((and (%not-p lit) (logic-atom-p (second lit)))
                           (dolist (g (%changed (car (second lit)) :removed))
-                            (%solve-from st cr i g :new (derive cr)))))))
+                            (%solve-from st cr i g :new (derive cr))))))
+          (when (%aggregate-dirty-p cr)
+            (%solve st (crule-body cr) '() :new (derive cr))))
         (dolist (cr new)
           (%solve st (crule-body cr) '() :new (derive cr)))
         (loop while work
@@ -745,6 +841,14 @@ negation stays in the body, so it is still checked in VIEW."
                    (dolist (entry (readers f (dstate-readers st) (constantly t)))
                      (let ((cr (first entry)))
                        (%solve-from st cr (second entry) f :new (derive cr))))))))))
+
+(defun %aggregate-dirty-p (cr)
+  "Does a relation CR reads inside an aggregate have a net change in this
+call (*CHANGE*)?"
+  (some (lambda (relation)
+          (let ((table (gethash relation *change*)))
+            (and table (plusp (hash-table-count table)))))
+        (crule-aggregated cr)))
 
 (defun %derivable-p (st rules fact)
   "Does one of RULES derive FACT in one step from the current model?"
@@ -797,7 +901,7 @@ negation stays in the body, so it is still checked in VIEW."
   (if (%auto-p)
       (%query-auto state pattern meter)
       (let ((answers '())
-            (variables (atom-variables pattern)))
+            (variables (rule-variables pattern)))
         (setf (budget-meter-partial-function meter) (lambda () answers))
         (%solve state pattern '() :new
                 (lambda (env)
@@ -843,7 +947,10 @@ transitively: an EQ set."
                  (setf (gethash r seen) t)
                  (dolist (table (list (dstate-readers st) (dstate-neg-readers st)))
                    (dolist (entry (gethash r table))
-                     (push (car (crule-head (first entry))) work))))))
+                     (push (car (crule-head (first entry))) work)))
+                 (dolist (cr (gethash r (dstate-agg-readers st)))
+                   (when (crule-head cr)
+                     (push (car (crule-head cr)) work))))))
     seen))
 
 (defun %overlay (st facts)
@@ -943,17 +1050,58 @@ transitively: an EQ set."
                                             (and (%not-p lit) (builtin-literal-p (second lit))))
                                      collect (substitute-bindings lit env))
                    :bindings (mapcar (lambda (v) (cons v (cdr (assoc v env))))
-                                     (atom-variables (rule-form (crule-rule cr)))))))
+                                     (rule-variables (crule-rule cr)))
+                   :aggregates (loop for lit in body
+                                     when (aggregate-literal-p lit)
+                                       collect (%aggregate-step st lit env)))))
 
-(defun %prefix-bound (prefix)
-  "Variables the positive atoms and the = chain of PREFIX bind."
+(defun %lists< (a b)
+  "Lexicographic FACT< on two lists of facts; a proper prefix is smaller."
+  (loop
+    (cond ((null b) (return nil))
+          ((null a) (return t))
+          ((fact< (car a) (car b)) (return t))
+          ((fact< (car b) (car a)) (return nil))
+          (t (pop a) (pop b)))))
+
+(defun %aggregate-step (st lit env)
+  "The AGGREGATE-STEP of the aggregate LIT in a proof step with bindings ENV
+(logic-protocol model.lisp): value, count, and the sorted, bounded
+witnesses (for :MIN / :MAX only the solutions at the value)."
+  (let* ((solutions (%aggregate-solutions st lit env :new))
+         (op (aggregate-operator lit))
+         (value (%fold op (mapcar #'car solutions)))
+         (positive (remove-if-not #'logic-atom-p (aggregate-body lit)))
+         (witnesses '()))
+    (dolist (s solutions)
+      (when (or (member op '(:count :sum)) (equal (car s) value))
+        (push (mapcar (lambda (a) (substitute-bindings a (cdr s))) positive) witnesses)))
+    (setf witnesses (sort (remove-duplicates witnesses :test #'equal) #'%lists<))
+    (make-instance 'aggregate-step
+                   :literal (substitute-bindings lit env)
+                   :value value
+                   :count (length solutions)
+                   :witnesses (subseq witnesses 0 (min +aggregate-witness-limit+
+                                                       (length witnesses))))))
+
+(defun %prefix-bound (prefix body)
+  "Variables the positive atoms, the = chain and the aggregates of PREFIX
+bind (an aggregate binds its result once its group, in BODY, is bound)."
   (let ((bound (atom-variables (remove-if-not #'logic-atom-p prefix)))
         (equalities (remove-if-not (lambda (l) (and (builtin-literal-p l)
                                                     (string= (symbol-name (car l)) "=")))
-                                   prefix)))
+                                   prefix))
+        (aggregates (loop for l in prefix
+                          when (aggregate-literal-p l)
+                            collect (cons (aggregate-result l)
+                                          (aggregate-group-variables l body)))))
     (flet ((known-p (x) (or (logic-constant-p x) (member x bound))))
       (loop
         (let ((changed nil))
+          (dolist (a aggregates)
+            (when (and (logic-variable-p (car a)) (not (member (car a) bound))
+                       (every #'known-p (cdr a)))
+              (push (car a) bound) (setf changed t)))
           (dolist (e equalities)
             (let ((a (second e)) (b (third e)))
               (cond ((and (logic-variable-p b) (not (member b bound)) (known-p a))
@@ -974,12 +1122,17 @@ transitively: an EQ set."
           (let ((b (mapcar (lambda (lit) (substitute-bindings lit env)) (crule-body cr))))
             (loop for k from 0 below (length b)
                   do (let* ((prefix (subseq b 0 (1+ k)))
-                            (bound (%prefix-bound prefix))
+                            (bound (%prefix-bound prefix b))
                             (kept (remove-if-not
                                    (lambda (lit)
                                      (or (logic-atom-p lit)
                                          (every (lambda (v) (member v bound))
-                                                (atom-variables lit))))
+                                                (if (aggregate-literal-p lit)
+                                                    (remove-if-not
+                                                     #'logic-variable-p
+                                                     (cons (aggregate-result lit)
+                                                           (aggregate-group-variables lit b)))
+                                                    (atom-variables lit)))))
                                    prefix)))
                        (unless (%has-solution-p st kept)
                          (push (make-instance 'why-not-reason :rule (crule-rule cr)
@@ -1059,11 +1212,25 @@ no write happens (E1)."
 
 (defstruct (clit (:constructor %make-clit (kind index relation vars consts)))
   "A literal compiled against its rule's variable numbering."
-  (kind :atom :type symbol)           ; :ATOM, :NOT (negated atom), :TEST (built-in), :NOT-TEST
+  (kind :atom :type symbol)           ; :ATOM, :NOT (negated atom), :TEST (built-in), :NOT-TEST,
+                                      ;   :AGGREGATE (RELATION holds the CAGG, VARS the group)
   (index -1 :type fixnum)             ; position in the body as written; -1 for a head
   (relation nil)                      ; atoms: the relation; built-ins: the operator's SYMBOL-NAME
   (vars #() :type simple-vector)      ; per argument: the variable number, or NIL for a constant
   (consts #() :type simple-vector))   ; per argument: the constant where VARS holds NIL
+
+(defstruct (cagg (:constructor %make-cagg))
+  "An aggregate literal compiled against its rule's numbering. The inner
+environment extends the rule's: the same numbers for the rule's variables,
+then the locals."
+  (op :count :type symbol)
+  (result nil)                        ; the result's variable number, or NIL
+  (result-const nil)                  ; the constant result when RESULT is NIL
+  (term nil)                          ; the term's inner variable number, or NIL
+  (term-const nil)                    ; the constant term when TERM is NIL
+  (nvars 0 :type fixnum)              ; the inner environment's length
+  (locals #() :type simple-vector)    ; the locals' inner variable numbers
+  (plan #() :type simple-vector))     ; static plan of the LITs, the group bound
 
 (defstruct (comp (:constructor %make-comp (nvars head body atoms positive)))
   "A rule compiled once (P1), with its static seed plans."
@@ -1078,13 +1245,13 @@ no write happens (E1)."
 (defstruct (pstep (:constructor %make-pstep))
   "One step of a plan (P2). Every argument action is fixed when the plan is
 made: there is no undo, and no slot is tested for NIL at run time."
-  (op :scan :type symbol)             ; :SEED :SCAN :PROBE :TEST :BIND
+  (op :scan :type symbol)             ; :SEED :SCAN :PROBE :TEST :BIND :AGGREGATE
   (clit nil)
   (codes #() :type simple-vector)     ; :SEED / :SCAN, per argument: 0 check the constant,
                                       ;   1 check the bound variable, 2 bind the variable
   (keys #() :type simple-vector)      ; :SCAN: positions known on entry, variables first
   (source :view)                      ; atoms: :VIEW, (:DELTA . RTAB), (:MINUS . RTAB), (:HEIGHT H . N)
-  (target 0 :type fixnum)             ; :BIND: the variable it sets
+  (target 0 :type fixnum)             ; :BIND, :AGGREGATE: the variable it sets (-1: compare)
   (from 0 :type fixnum)               ; :BIND: the argument (0 or 1) it takes the value of
   (scratch nil))                      ; :SCAN: a cons for bucket keys; :PROBE and (not ATOM):
                                       ;   a fact-shaped list. A template only: static plans
@@ -1156,13 +1323,63 @@ NUMBERING lacks gets the next number."
                                     (setf (gethash a numbering) (hash-table-count numbering))))
                           (setf (svref consts i) a)))
              (%make-clit kind index relation vars consts))))
-    (cond ((%not-p lit)
+    (cond ((aggregate-literal-p lit) (%compile-aggregate lit index numbering))
+          ((%not-p lit)
            (let ((inner (second lit)))
              (if (builtin-literal-p inner)
                  (make :not-test (symbol-name (car inner)) (cdr inner))
                  (make :not (car inner) (cdr inner)))))
           ((builtin-literal-p lit) (make :test (symbol-name (car lit)) (cdr lit)))
           (t (make :atom (car lit) (cdr lit))))))
+
+(defun %compile-aggregate (lit index numbering)
+  "The aggregate LIT at INDEX as an :AGGREGATE CLIT. NUMBERING holds every
+rule variable (RULE-VARIABLES), so the group is the LIT's variables it
+has; the locals are numbered after them in a copy."
+  (let* ((inner (let ((copy (make-hash-table :test 'eq :size (hash-table-count numbering))))
+                  (maphash (lambda (k v) (setf (gethash k copy) v)) numbering)
+                  copy))
+         (vars (%aggregate-inner-variables lit))
+         (group (remove-if-not (lambda (v) (gethash v numbering)) vars))
+         (locals (remove-if (lambda (v) (gethash v numbering)) vars))
+         (body (%compile-body (aggregate-body lit) inner))
+         (result (aggregate-result lit))
+         (term (aggregate-term lit))
+         (nvars (hash-table-count inner))
+         (group-numbers (mapcar (lambda (v) (gethash v numbering)) group))
+         (agg (%make-cagg
+               :op (aggregate-operator lit)
+               :result (and (logic-variable-p result) (gethash result numbering))
+               :result-const (and (not (logic-variable-p result)) result)
+               :term (and (logic-variable-p term) (gethash term inner))
+               :term-const (and (not (logic-variable-p term)) term)
+               :nvars nvars
+               :locals (map 'simple-vector (lambda (v) (gethash v inner)) locals)
+               :plan (%plan nil nvars (coerce body 'list) group-numbers (constantly :view)))))
+    (%make-clit :aggregate index agg
+                (coerce group-numbers 'simple-vector)
+                (make-array (length group-numbers) :initial-element nil))))
+
+(defun %aggregate-value (st agg env view)
+  "(values VALUE FOUND): the compiled aggregate AGG under ENV, its LITs read
+in :OLD under VIEW :OLD and in the model otherwise."
+  (let ((inner (make-array (cagg-nvars agg) :initial-element nil))
+        (locals (cagg-locals agg))
+        (term (cagg-term agg))
+        (seen (make-hash-table :test 'equal :size +small-table-size+))
+        (values '()))
+    (replace inner env)
+    (block solve
+      (%run-plan st (cagg-plan agg) 0 inner (if (eq view :old) :old :new)
+                 (lambda (e)
+                   (let ((key (map 'list (lambda (v) (svref e v)) locals)))
+                     (unless (gethash key seen)
+                       (setf (gethash key seen) t)
+                       (push (if term (svref e term) (cagg-term-const agg)) values)
+                       ;; No locals: one solution at most.
+                       (when (zerop (length locals))
+                         (return-from solve)))))))
+    (%fold (cagg-op agg) values)))
 
 (defun %compile-body (literals numbering)
   (let ((i -1))
@@ -1174,13 +1391,13 @@ NUMBERING lacks gets the next number."
 
 (defun %compile-crule (crule)
   "CRULE compiled once (P1): its variables numbered in the order of
-(ATOM-VARIABLES (RULE-FORM RULE)), so an environment is a SIMPLE-VECTOR
+(RULE-VARIABLES RULE), aggregate locals left out, so an environment is a SIMPLE-VECTOR
 indexed by variable number and the proof bindings come out in order; each
 literal's arguments as constants or variable numbers; a static plan (%PLAN
 with no state) per body literal that can seed a derivation, for the rest of
 the body with that literal's variables bound, and one with the head's
 variables bound (re-derive). Reads the rule only (E2)."
-  (let* ((numbering (%numbering (atom-variables (rule-form (crule-rule crule)))))
+  (let* ((numbering (%numbering (rule-variables (crule-rule crule))))
          (head (%compile-literal (crule-head crule) -1 numbering))
          (body (%compile-body (crule-body crule) numbering))
          (comp (%make-comp (hash-table-count numbering) head body
@@ -1228,7 +1445,7 @@ or = with one side known?"
     (:test (let ((a (%known-arg-p c 0 bound))
                  (b (%known-arg-p c 1 bound)))
              (or (and a b) (and (or a b) (string= (clit-relation c) "=")))))
-    ((:not :not-test) (%all-known-p c bound))))
+    ((:not :not-test :aggregate) (%all-known-p c bound))))
 
 (defun %atom-rank (c bound)
   "(values GROUP KNOWN) of the atom C: GROUP 0 when every argument is known
@@ -1291,6 +1508,13 @@ against a given fact. Otherwise :PROBE when every argument is known, else
 (defun %filter-step (c bound)
   "The step for C, ready per %READY-P: = with one side unknown binds it;
 anything else is a test."
+  (when (eq (clit-kind c) :aggregate)
+    (let ((r (cagg-result (clit-relation c))))
+      (return-from %filter-step
+        (if (and r (zerop (sbit bound r)))
+            (progn (setf (sbit bound r) 1)
+                   (%make-pstep :op :aggregate :clit c :target r))
+            (%make-pstep :op :aggregate :clit c :target -1)))))
   (if (and (eq (clit-kind c) :test) (not (%all-known-p c bound)))
       (let ((to (if (%known-arg-p c 0 bound) 1 0)))
         (setf (sbit bound (svref (clit-vars c) to)) 1)
@@ -1450,7 +1674,19 @@ keeps, and writes no table a step may be reading (E1)."
                                 (run (1+ k))))
                        (:bind (setf (svref env (pstep-target step))
                                     (%arg (pstep-clit step) (pstep-from step) env))
-                              (run (1+ k)))))))
+                              (run (1+ k)))
+                       (:aggregate
+                        (let ((agg (clit-relation (pstep-clit step))))
+                          (multiple-value-bind (value found) (%aggregate-value st agg env view)
+                            (when found
+                              (let ((target (pstep-target step)))
+                                (cond ((>= target 0)
+                                       (setf (svref env target) value)
+                                       (run (1+ k)))
+                                      ((equal value (if (cagg-result agg)
+                                                        (svref env (cagg-result agg))
+                                                        (cagg-result-const agg)))
+                                       (run (1+ k)))))))))))))
              (walk (tab step k added exclude height)
                ;; The facts of TAB's best bucket that match STEP, skipping
                ;; those ADDED (a *CHANGE* table) or in EXCLUDE, and keeping
@@ -1611,18 +1847,21 @@ otherwise :SET-AT-A-TIME or :PER-FACT (%SET-AT-A-TIME-P), after calling
         mode))))
 
 (defun %lower-reads (st s rules)
-  "(values POSITIVE NEGATED): EQ sets of the lower relations RULES (of
-stratum S) read through positive atoms, and of the relations they read
-under NOT."
+  "(values POSITIVE NEGATED AGGREGATED): EQ sets of the lower relations
+RULES (of stratum S) read through positive atoms, of the relations they read
+under NOT, and of those they read inside aggregates."
   (let ((positive (make-hash-table :test 'eq :size +small-table-size+))
-        (negated (make-hash-table :test 'eq :size +small-table-size+)))
+        (negated (make-hash-table :test 'eq :size +small-table-size+))
+        (aggregated (make-hash-table :test 'eq :size +small-table-size+)))
     (dolist (cr rules)
+      (dolist (r (crule-aggregated cr))
+        (setf (gethash r aggregated) t))
       (loop for c across (comp-body (%crule-compiled cr))
             do (case (clit-kind c)
                  (:atom (when (< (%stratum st (clit-relation c)) s)
                           (setf (gethash (clit-relation c) positive) t)))
                  (:not (setf (gethash (clit-relation c) negated) t)))))
-    (values positive negated)))
+    (values positive negated aggregated)))
 
 (defun %lower-changes (relations status)
   "((RELATION . FACTS) ...): the facts of each of RELATIONS (an EQ set) with
@@ -1673,7 +1912,7 @@ written (E1)."
                           (setf (gethash h seen) t)
                           (push h heads)))))))))
 
-(defun %over-delete-auto (st s old new retracted pos neg od mode meter)
+(defun %over-delete-auto (st s old new retracted pos neg od mode meter &optional dirty)
   "Phase 1 of %MAINTAIN-STRATUM-AUTO in MODE: OD (fact -> T) gets every fact
 with a derivation by an OLD rule of stratum S in :OLD through a fact already
 in OD, a RETRACTED fact, a POS fact (lower net removals, (RELATION . FACTS))
@@ -1694,6 +1933,10 @@ closure in either mode."
                    (od-add (%instantiate head env))))))
       (dolist (f retracted)
         (od-add f))
+      ;; Rules whose aggregates read a changed relation: every derivation
+      ;; in :OLD (AGGREGATES in the header).
+      (dolist (cr dirty)
+        (%solve-all st (%crule-compiled cr) :old (derive cr)))
       (ecase mode
         (:per-fact
          ;; The 0.1.0 worklist on compiled rules: one seed per fact and literal.
@@ -1832,13 +2075,15 @@ depend on the mode):
          (old (remove-if (lambda (cr) (member cr new)) rules))
          (*old-removed* (make-hash-table :test 'eq :size +small-table-size+))
          (od (make-hash-table :test 'equal :size +small-table-size+)))
-    (multiple-value-bind (pos-reads neg-reads) (%lower-reads st s old)
+    (multiple-value-bind (pos-reads neg-reads agg-reads) (%lower-reads st s old)
       ;; 1. Over-delete (view :OLD).
       (let* ((pos (%lower-changes pos-reads :removed))
              (neg (%lower-changes neg-reads :added))
-             (mode (%phase-mode st s :over-delete (%by-relation retracted) pos neg)))
+             (agg (append (%lower-changes agg-reads :added) (%lower-changes agg-reads :removed)))
+             (mode (%phase-mode st s :over-delete (%by-relation retracted) pos neg agg)))
         (when mode
-          (%over-delete-auto st s old new retracted pos neg od mode meter)))
+          (%over-delete-auto st s old new retracted pos neg od mode meter
+                             (remove-if-not #'%aggregate-dirty-p old))))
       ;; 2. Remove the over-deleted facts, then re-derive them per fact
       ;; (view :NEW).
       (let ((deleted (loop for f being the hash-keys of od collect f))
@@ -1860,7 +2105,8 @@ depend on the mode):
             (model-add st f)
             (%note f :added)
             (push f entered)))
-        (let* ((first (%first-derivations st new meter))
+        (let* ((first (%first-derivations st (append new (remove-if-not #'%aggregate-dirty-p old))
+                                          meter))
                (pos (%lower-changes pos-reads :added))
                (neg (%lower-changes neg-reads :removed))
                (mode (%phase-mode st s :insert (%by-relation (append asserted redone first))
@@ -1873,7 +2119,7 @@ depend on the mode):
 (defun %query-auto (st pattern meter)
   "BACKEND-QUERY under :AUTO: PATTERN compiled and planned once against the
 current sizes, the same answers, charges and partial function."
-  (let* ((variables (atom-variables pattern))
+  (let* ((variables (rule-variables pattern))
          (numbering (%numbering variables))
          (body (%compile-body pattern numbering))
          (nvars (hash-table-count numbering))
