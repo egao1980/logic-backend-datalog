@@ -139,18 +139,19 @@ Saturday. Dates are day numbers, YEAR's Jan 1 being (* YEAR 1000)."
   (query program '(day-status ?d ?n) :assume facts :budget :unlimited))
 
 (defun per-model (runs thunk)
-  "Seconds per call of THUNK: the best of three batches of RUNS calls."
-  (/ (best-seconds 3 (lambda () (dotimes (i runs) (funcall thunk)))) runs))
+  "Seconds per call of THUNK: the best of seven batches of RUNS calls."
+  (/ (best-seconds 7 (lambda () (dotimes (i runs) (funcall thunk)))) runs))
 
 (deftest bench-year-models
-  ;; Three ways to get a year model from one rule set: a new program with
-  ;; rules and facts, :ASSUME on a rules-only program, and UPDATE of a
-  ;; rules-only program with the year's facts (a 1100-fact delta).
+  ;; Four ways to get a year model from one rule set: a new program with
+  ;; rules and facts, :ASSUME on a rules-only program, UPDATE of a
+  ;; rules-only program with the year's facts (a 1100-fact delta), and
+  ;; COPY-PROGRAM of the rules-only program with the facts.
   (let* ((facts (year-facts 2024))
          (rules-only (make-program :rules *year-rules* :budget :unlimited))
          (full (make-program :rules *year-rules* :facts facts :budget :unlimited))
          (expected (query full '(day-status ?d ?n) :budget :unlimited))
-         (runs 50))
+         (runs 100))
     (ok (= 43 (length *year-rules*)) "43 rules")
     (ok (< 1000 (length facts) 1200) (format nil "~D facts" (length facts)))
     (ok (equal expected (year-status rules-only facts)) ":assume = a program with the facts")
@@ -161,10 +162,14 @@ Saturday. Dates are day numbers, YEAR's Jan 1 being (* YEAR 1000)."
     (ok (member '(substitute :workday 2024055 2024053 "День защитника Отечества")
                 (program-facts full :relation 'substitute) :test #'equal)
         "a substitute day was placed")
+    (ok (equal expected (query (copy-program rules-only :facts facts :budget :unlimited)
+                               '(day-status ?d ?n) :budget :unlimited))
+        "copy-program = a program with the facts")
     (let ((build (per-model runs (lambda () (make-program :rules *year-rules* :facts facts
                                                                   :budget :unlimited))))
+          (copy (per-model runs (lambda () (copy-program rules-only :facts facts :budget :unlimited))))
           (assume (per-model runs (lambda () (year-status rules-only facts))))
-          (update (/ (loop repeat 3
+          (update (/ (loop repeat 7
                            minimize (let ((ps (loop repeat runs
                                                     collect (make-program :rules *year-rules*
                                                                           :budget :unlimited))))
@@ -172,7 +177,8 @@ Saturday. Dates are day numbers, YEAR's Jan 1 being (* YEAR 1000)."
                                                  (dolist (p ps)
                                                    (update p :assert facts :budget :unlimited))))))
                      runs)))
-      (report (format nil "year model, ~D rules x ~D facts, per model"
-                      (length *year-rules*) (length facts))
-              "make-program" build ":assume query" assume "update" update)
-      (ok (plusp (+ build assume update))))))
+      (format t "~&  [bench] year model, ~D rules x ~D facts, ms per model: make-program ~,3F, ~
+:assume query ~,3F, update ~,3F, copy-program ~,3F~%"
+              (length *year-rules*) (length facts)
+              (* 1000 build) (* 1000 assume) (* 1000 update) (* 1000 copy))
+      (ok (plusp (+ build assume update copy))))))

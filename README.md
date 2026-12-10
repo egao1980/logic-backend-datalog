@@ -10,6 +10,32 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.8.0 runs logic-protocol 0.8.0 and makes many small models built from one rule set cheap (#20, logic-protocol#21):
+
+- an update that only asserts, into a program whose model is small next to it (a rules-only program, an empty one, a `copy-program` of one, a `query … :assume` over one), rebuilds the reached relations from scratch with no incremental bookkeeping (P7 in the header of `src/backend.lisp`). Same model, same delta;
+- an argument position is indexed on its first lookup, and an index bucket is a list until it grows past 16 facts (it was one hash table per value);
+- `backend-copy-state` for `copy-program`: the copy shares the compiled rules.
+
+One calendar year model (43 rules from cl-stack-calendars with negation and aggregates, 1162 facts; `bench-year-models`), ms per model on SBCL 2.6.11 arm64:
+
+| | 0.7.0 | 0.8.0 |
+|---|---|---|
+| `make-program :rules … :facts …` | 3.39 | 0.77 |
+| `query … :assume facts` on a rules-only program | 2.02 | 0.46 |
+| `update :assert facts` on a rules-only program | 3.70 | 0.59 |
+| `copy-program rules-only :facts facts` | — | 0.49 |
+
+```lisp
+;; One rule set, many fact sets (*YEAR-RULES* and YEAR-FACTS are in
+;; tests/year-model-test.lisp): build it once, copy it per fact set.
+(defvar *rules-only* (make-program :rules *year-rules*))
+(let ((year (copy-program *rules-only* :facts (year-facts 2024))))
+  (query year '(day-status ?d ?n))
+  (explain year '(substitute :workday 2024055 2024053 "День защитника Отечества")))
+;; Or, for one read, nothing kept:
+(query *rules-only* '(day-status ?d ?n) :assume (year-facts 2024))
+```
+
 0.7.0 runs logic-protocol 0.7.0 and evaluates stratified aggregates (logic-protocol#7). "The first free day after D" is one rule:
 
 ```lisp

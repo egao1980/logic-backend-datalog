@@ -113,12 +113,34 @@
 ;;;      k-1 there, the earlier literals reading height <= k-2 and the later
 ;;;      ones <= k-1. Proofs and why-not traces are then chosen as before.
 ;;;
-;;;   P6 INDEX MEMORY (shared state, so under both evaluators). An index
-;;;      bucket, and any table made per delta or per round, starts with a
-;;;      few entries (MAKE-HASH-TABLE :SIZE) and grows. ECL's default hash
-;;;      table holds 1024 entries, so 0.1.0's one EQUAL table per
-;;;      (POSITION . VALUE) costs about 1 GB per 40k facts of distinct
-;;;      arguments there, and the benchmarks exhaust ECL's default 4 GB heap.
+;;;   P6 INDEX MEMORY (shared state, so under both evaluators). Per
+;;;      argument position an RTAB has a value table (value -> bucket),
+;;;      built on the first lookup that needs it (0.8.0, #20: most
+;;;      positions of most relations are never probed) and then kept up to
+;;;      date by every insert and remove. A bucket is a list of facts up to
+;;;      +BUCKET-LIST-LIMIT+, then an EQUAL table (removal stays cheap). A
+;;;      reader may build a value table on a shared state: it builds a
+;;;      complete one privately and publishes it (%BUILD-POSITION), so a
+;;;      race only builds it twice. Tables made per delta or per round
+;;;      start with a few entries. (0.1.0 kept one EQUAL table per
+;;;      (POSITION . VALUE): about 1 GB per 40k facts of distinct arguments
+;;;      on ECL, whose default table holds 1024 entries.)
+;;;
+;;;   P7 FRESH LOAD (0.8.0, #20). An UPDATE that only asserts, into a state
+;;;      whose model holds at most as many facts in the relations the new
+;;;      facts reach as there are new facts (a rules-only or empty program,
+;;;      a COPY-PROGRAM of one, or an :ASSUME overlay over one), rebuilds
+;;;      those relations from scratch: new RTABs (presized from the base
+;;;      facts and from the size each head relation had the last time,
+;;;      DSTATE-SIZES), the base facts, then each stratum's rules over the
+;;;      model and semi-naive rounds over what each round added. No DRed
+;;;      bookkeeping (*CHANGE*, the undo log, phase modes): the stratified
+;;;      fixpoint is unique, so the model is the one maintenance gives, and
+;;;      the delta is the difference between the old and the new RTABs.
+;;;      %FRESH-UPDATE restores the old RTABs and BASE on a non-local exit.
+;;;      An :ASSUME overlay builds no copies of the parent's RTABs it would
+;;;      discard, and keeps its assumed facts in a list until a call needs
+;;;      its BASE table (%BASE): a query never does.
 ;;;
 ;;;   The benchmarks are soft tests with ratio bounds under the speedups a
 ;;;   throwaway reference implementation measured on SBCL and on ECL (see
@@ -141,8 +163,12 @@
 ;;;   relations its facts reach, and never writes the program's state. Reads
 ;;;   write no shared state: rules are compiled when installed, each plan
 ;;;   run fills its own lookup keys (%RUN-SCRATCH, 0.4.1), and the EXPLAIN
-;;;   caches are published whole (%PUBLISH). So any number of threads
-;;;   may read one state while no write runs (logic-protocol's contract).
+;;;   caches and value tables (P6) are published whole (%PUBLISH). The P7
+;;;   size hints are fixnums in cells made when rules are installed; any
+;;;   value a racing reader writes is a valid hint. So any number of
+;;;   threads may read one state while no write runs (logic-protocol's
+;;;   contract). BACKEND-COPY-STATE (COPY-PROGRAM, logic-protocol 0.8) is a
+;;;   read too: the copy shares the rule slots and compiled rules.
 ;;;
 ;;; - TIME STEPS (Dedalus, :NEXT rules). BACKEND-TICK reads the :NEXT rules'
 ;;;   bodies against the current model, makes their heads the new base facts
@@ -178,8 +204,9 @@
 ;;;   DATALOG-BACKEND when it is NIL.
 ;;;
 ;;; - PORTABILITY. Portable CL only (SBCL, CCL, ECL): no implementation
-;;;   internals; hash tables with EQUAL keys; no reliance on hash-table
-;;;   iteration order for anything the protocol returns.
+;;;   internals (a write barrier on SBCL only, %PUBLISH); hash tables with
+;;;   EQUAL keys; no reliance on hash-table iteration order for anything
+;;;   the protocol returns.
 
 (defclass datalog-backend (logic-backend) ()
   (:documentation "Semi-naive Datalog with DRed maintenance, stratified
@@ -230,11 +257,21 @@ for every stratum phase whose input delta is not empty: PHASE :OVER-DELETE or
 ;;; Invariants:
 ;;; I1  the model (the RTABs) is the stratified fixpoint of BASE under the
 ;;;     :NORMAL rules;
-;;; I2  a fact is in an RTAB's ALL table iff it is in each bucket
-;;;     (POSITION . VALUE) of its arguments;
+;;; I2  a fact is in an RTAB's ALL table iff it is in the bucket of its
+;;;     value at each position whose value table is built (P6);
 ;;; I3  every write to the RTABs or BASE goes through the four logged
 ;;;     mutators, and BACKEND-ADD-RULES replaces (never mutates) the rule
 ;;;     slots, so a rollback replays the undo log and restores the slots.
+;;;     P7 is the exception: it writes new RTABs only and %FRESH-UPDATE
+;;;     puts the old ones back.
+
+(defmacro %publish (place value)
+  "(SETF PLACE VALUE) for a cache other threads may read (README, Threads):
+VALUE is fully built before it becomes visible. A write barrier on SBCL
+(weakly ordered CPUs); elsewhere a plain SETF."
+  `(progn
+     #+sbcl (sb-thread:barrier (:write))
+     (setf ,place ,value)))
 
 (defconstant +small-table-size+ 4
   "The initial :SIZE of every table made per delta, round or level (P6).")
@@ -290,13 +327,21 @@ table (P6).")
 published (P6: built on first use). Reads may build one at the same time
 on a shared state: each builds its own complete table and the last one
 stays, so any table a reader holds is right."
-  (let ((table (make-hash-table :test 'equal)))
-    (%do-facts (f (rtab-all tab))
+  (let* ((all (rtab-all tab))
+         ;; A quarter of the facts: most positions have repeated values.
+         (table (make-hash-table :test 'equal
+                                 :size (max 16 (floor (hash-table-count all) 4)))))
+    (%do-facts (f all)
       (let ((tail (nthcdr pos (cdr f))))
         (when (consp tail)
-          (%bucket-add table (car tail) f))))
-    #+sbcl (sb-thread:barrier (:write))
-    (setf (svref (rtab-index tab) pos) table)))
+          (push f (gethash (car tail) table)))))
+    (maphash (lambda (value bucket)
+               (when (nthcdr +bucket-list-limit+ bucket)
+                 (let ((h (make-hash-table :test 'equal :size (length bucket))))
+                   (dolist (f bucket) (setf (gethash f h) t))
+                   (setf (gethash value table) h))))
+             table)
+    (%publish (svref (rtab-index tab) pos) table)))
 
 (defun %rtab-bucket (tab pos value)
   "The bucket of VALUE at position POS of TAB, or NIL (no such fact)."
@@ -321,9 +366,11 @@ stays, so any table a reader holds is right."
   (readers (make-hash-table :test 'eq))    ; relation -> ((CRULE INDEX STRATUM) ...) positive atoms
   (neg-readers (make-hash-table :test 'eq)) ; relation -> ((CRULE INDEX STRATUM) ...) (not ATOM)
   (agg-readers (make-hash-table :test 'eq)) ; relation -> CRULEs that read it inside an aggregate
+  (sizes (make-hash-table :test 'eq))      ; head relation -> (N): its size last time P7 built it
   (log :off)                               ; undo log during a transaction
   (heights nil)                            ; EXPLAIN cache, dropped on every write
   (cone nil)                               ; :AUTO EXPLAIN cache (P5), (COVERED . HEIGHTS), dropped likewise
+  (pending-base '())                       ; P7 overlay: base facts not yet in BASE (%BASE adds them)
   (parent-base nil)                        ; overlay (BACKEND-ASSUME): the parent's BASE, read only
   (shared nil))                            ; overlay: EQ set of relations whose RTAB is the parent's
 
@@ -334,8 +381,23 @@ stays, so any table a reader holds is right."
   (let ((tab (gethash (car fact) (dstate-rels st))))
     (and tab (gethash fact (rtab-all tab)) t)))
 
+(defun %base (st)
+  "ST's BASE table. A P7 overlay keeps its assumed facts in PENDING-BASE
+until the first call needs the table: a query never does. Overlays are read
+by the one call that made them, so this write is not shared."
+  (let ((pending (dstate-pending-base st)))
+    (when pending
+      (let* ((old (dstate-base st))
+             (table (make-hash-table :test 'equal
+                                     :size (+ (hash-table-count old) (length pending)))))
+        (maphash (lambda (f v) (setf (gethash f table) v)) old)
+        (dolist (f pending) (setf (gethash f table) t))
+        (setf (dstate-base st) table
+              (dstate-pending-base st) '())))
+    (dstate-base st)))
+
 (defun base-p (st fact)
-  (and (or (gethash fact (dstate-base st))
+  (and (or (gethash fact (%base st))
            (let ((parent (dstate-parent-base st)))
              (and parent (gethash fact parent))))
        t))
@@ -345,7 +407,7 @@ stays, so any table a reader holds is right."
   (let ((parent (dstate-parent-base st)))
     (when parent
       (maphash (lambda (f v) (declare (ignore v)) (funcall fn f)) parent)))
-  (maphash (lambda (f v) (declare (ignore v)) (funcall fn f)) (dstate-base st)))
+  (maphash (lambda (f v) (declare (ignore v)) (funcall fn f)) (%base st)))
 
 (defun %base-list (st)
   (let ((facts '()))
@@ -354,7 +416,7 @@ stays, so any table a reader holds is right."
 
 (defun %rtab-insert (tab fact)
   "Add FACT to TAB's ALL table and to its bucket at each position whose
-value table is built (nothing when it is there already)."
+value table is built; T. Nothing, and NIL, when it is there already."
   (let* ((all (rtab-all tab))
          (n (hash-table-count all)))
     (setf (gethash fact all) t)
@@ -369,7 +431,8 @@ value table is built (nothing when it is there already)."
                            index new)))
                  (let ((table (svref index pos)))
                    (when table
-                     (%bucket-add table arg fact))))))))
+                     (%bucket-add table arg fact))))
+        t))))
 
 (defun %writable (st relation)
   "An overlay must never write a parent's RTAB (BACKEND-ASSUME copies every
@@ -402,14 +465,6 @@ relation a write can reach up front)."
                                (setf (gethash arg table) rest)
                                (remhash arg table)))))))))))
 
-(defmacro %publish (place value)
-  "(SETF PLACE VALUE) for a cache other threads may read (README, Threads):
-VALUE is fully built before it becomes visible. A write barrier on SBCL
-(weakly ordered CPUs); elsewhere a plain SETF."
-  `(progn
-     #+sbcl (sb-thread:barrier (:write))
-     (setf ,place ,value)))
-
 (defun %log (st op fact)
   (let ((log (dstate-log st)))
     (unless (eq log :off)
@@ -433,13 +488,13 @@ VALUE is fully built before it becomes visible. A write barrier on SBCL
 
 (defun base-add (st fact)
   (unless (base-p st fact)
-    (setf (gethash fact (dstate-base st)) t)
+    (setf (gethash fact (%base st)) t)
     (%log st :base-add fact)
     t))
 
 (defun base-remove (st fact)
   (when (base-p st fact)
-    (remhash fact (dstate-base st))
+    (remhash fact (%base st))
     (%log st :base-remove fact)
     t))
 
@@ -448,20 +503,20 @@ VALUE is fully built before it becomes visible. A write barrier on SBCL
     (ecase (car entry)
       (:model-add (%raw-model-remove st fact))
       (:model-remove (%raw-model-add st fact))
-      (:base-add (remhash fact (dstate-base st)))
-      (:base-remove (setf (gethash fact (dstate-base st)) t)))))
+      (:base-add (remhash fact (%base st)))
+      (:base-remove (setf (gethash fact (%base st)) t)))))
 
 (defun %rule-slots (st)
   (list (dstate-rules st) (dstate-normal st) (dstate-next st) (dstate-strata st)
         (dstate-stratum-of st) (dstate-readers st) (dstate-neg-readers st)
-        (dstate-agg-readers st)))
+        (dstate-agg-readers st) (dstate-sizes st)))
 
 (defun %restore-rule-slots (st slots)
-  (destructuring-bind (rules normal next strata stratum-of readers neg-readers agg-readers) slots
+  (destructuring-bind (rules normal next strata stratum-of readers neg-readers agg-readers sizes) slots
     (setf (dstate-rules st) rules (dstate-normal st) normal (dstate-next st) next
           (dstate-strata st) strata (dstate-stratum-of st) stratum-of
           (dstate-readers st) readers (dstate-neg-readers st) neg-readers
-          (dstate-agg-readers st) agg-readers)))
+          (dstate-agg-readers st) agg-readers (dstate-sizes st) sizes)))
 
 (defmacro with-transaction ((st) &body body)
   "Run BODY; on a non-local exit undo every write it made to ST."
@@ -508,7 +563,15 @@ new CRULEs."
          (stratum-of (make-hash-table :test 'eq))
          (readers (make-hash-table :test 'eq))
          (neg-readers (make-hash-table :test 'eq))
-         (agg-readers (make-hash-table :test 'eq)))
+         (agg-readers (make-hash-table :test 'eq))
+         (sizes (make-hash-table :test 'eq)))
+    ;; Size hints (P7): one cell per head relation, kept across ADD-RULES.
+    ;; The table never changes after this; the cells are written without a
+    ;; lock (a fixnum; any value is a valid hint).
+    (dolist (cr normal)
+      (let ((r (car (crule-head cr))))
+        (unless (gethash r sizes)
+          (setf (gethash r sizes) (or (gethash r (dstate-sizes st)) (list 0))))))
     (dolist (cr normal)
       (dolist (r (crule-aggregated cr))
         (push cr (gethash r agg-readers))))
@@ -528,7 +591,7 @@ new CRULEs."
       (setf (dstate-rules st) all (dstate-normal st) normal (dstate-next st) next
             (dstate-strata st) vector (dstate-stratum-of st) stratum-of
             (dstate-readers st) readers (dstate-neg-readers st) neg-readers
-            (dstate-agg-readers st) agg-readers))
+            (dstate-agg-readers st) agg-readers (dstate-sizes st) sizes))
     ;; Compiled now, not on first use: reads must not write shared state.
     (dolist (cr new) (%crule-compiled cr))
     new))
@@ -1036,7 +1099,9 @@ copied, or, when FRESH, left out (P7 installs new ones)."
   (let ((overlay (make-dstate))
         (shared (make-hash-table :test 'eq)))
     (setf (dstate-base overlay) (make-hash-table :test 'equal
-                                                 :size (max +small-table-size+ (length facts)))
+                                                 :size (if fresh
+                                                           +small-table-size+
+                                                           (max +small-table-size+ (length facts))))
           (dstate-parent-base overlay) (dstate-base st)
           (dstate-rels overlay) (make-hash-table :test 'eq)
           (dstate-shared overlay) shared)
@@ -1067,6 +1132,24 @@ copied, or, when FRESH, left out (P7 installs new ones)."
               (let ((overlay (%overlay state new reach)))
                 (backend-update backend overlay new '() meter)
                 overlay))))))
+
+(defmethod backend-copy-state ((backend datalog-backend) state rules)
+  "logic-protocol 0.8 COPY-PROGRAM: a new state sharing STATE's rule slots
+and compiled rules (never mutated, I3; plans are shared by threads anyway,
+E2) with copies of its RTABs and BASE. Reads STATE only."
+  (declare (ignore rules))
+  (when (dstate-parent-base state)
+    (error "Datalog: BACKEND-COPY-STATE on an overlay"))
+  (let ((copy (make-dstate))
+        (base (dstate-base state)))
+    (%restore-rule-slots copy (%rule-slots state))
+    (setf (dstate-base copy) (make-hash-table :test 'equal
+                                              :size (max +small-table-size+ (hash-table-count base))))
+    (maphash (lambda (f v) (setf (gethash f (dstate-base copy)) v)) base)
+    (maphash (lambda (relation tab)
+               (setf (gethash relation (dstate-rels copy)) (%copy-rtab tab)))
+             (dstate-rels state))
+    copy))
 
 ;;; ------------------------------------------------------------------
 ;;; Explain (unbudgeted). Least heights, level by level: base facts 0; a
@@ -1366,10 +1449,14 @@ coded 2."
 
 (defun %instantiate (c env)
   "A fresh fact: the atom C with ENV's values."
-  (let ((vars (clit-vars c)) (consts (clit-consts c)))
-    (cons (clit-relation c)
-          (loop for i below (length vars)
-                collect (let ((v (svref vars i))) (if v (svref env v) (svref consts i)))))))
+  (declare (simple-vector env))
+  (let* ((vars (clit-vars c))
+         (consts (clit-consts c))
+         (args '()))
+    (declare (simple-vector vars consts))
+    (loop for i of-type fixnum from (1- (length vars)) downto 0
+          do (push (let ((v (svref vars i))) (if v (svref env v) (svref consts i))) args))
+    (cons (clit-relation c) args)))
 
 (defun %fill (step fact env)
   "FACT, this run's copy of STEP's scratch, holding C's values under ENV: a
@@ -1451,9 +1538,25 @@ in :OLD under VIEW :OLD and in the model otherwise."
   (let ((inner (make-array (cagg-nvars agg) :initial-element nil))
         (locals (cagg-locals agg))
         (term (cagg-term agg))
-        (seen (make-hash-table :test 'equal :size +small-table-size+))
-        (values '()))
+        (op (cagg-op agg)))
     (replace inner env)
+    (when (member op '(:min :max))
+      ;; A repeated solution changes no minimum or maximum: no table of the
+      ;; solutions seen, no list of values (%FOLD's order, TERM<).
+      (let ((best nil) (found nil))
+        (%run-plan st (cagg-plan agg) 0 inner (if (eq view :old) :old :new)
+                   (lambda (e)
+                     (let ((v (if term (svref e term) (cagg-term-const agg))))
+                       (when (or (not found)
+                                 (if (eq op :min) (term< v best) (term< best v)))
+                         (setf best v found t)))))
+        (return-from %aggregate-value (values best found))))
+    (%aggregate-fold st agg inner locals term view)))
+
+(defun %aggregate-fold (st agg inner locals term view)
+  "%AGGREGATE-VALUE for :COUNT and :SUM: the distinct solutions folded."
+  (let ((seen (make-hash-table :test 'equal :size +small-table-size+))
+        (values '()))
     (block solve
       (%run-plan st (cagg-plan agg) 0 inner (if (eq view :old) :old :new)
                  (lambda (e)
@@ -2245,43 +2348,52 @@ it on a non-local exit (the RTABs of OLD and the BASE entries of FACTS)."
             do (%do-facts (f (rtab-all tab))
                  (when (base-p st f) (push f (gethash r groups)))))
     (loop for r being the hash-keys of reach
-          do (let ((group (gethash r groups)))
-               (setf (gethash r rels) (make-rtab (and group (length group))))))
-    (let ((base (dstate-base st)))
-      (dolist (f facts)
-        (charge-budget meter)
-        (setf (gethash f base) t)))
+          do (let ((group (gethash r groups))
+                   (hint (car (gethash r (dstate-sizes st)))))
+               (setf (gethash r rels)
+                     (make-rtab (max (length group) (or hint 0))))))
+    (if (dstate-parent-base st)
+        (progn (dolist (f facts) (charge-budget meter))
+               (setf (dstate-pending-base st)
+                     (if (dstate-pending-base st) (append facts (dstate-pending-base st)) facts)))
+        (let ((base (dstate-base st)))
+          (dolist (f facts)
+            (charge-budget meter)
+            (setf (gethash f base) t))))
     (maphash (lambda (r group)
                (let ((tab (gethash r rels)))
                  (dolist (f group) (%rtab-insert tab f))))
              groups)
     ;; Strata in order; each one's rules, then semi-naive rounds over what
     ;; the last round added (as the set-at-a-time insert phase, P3).
-    (let ((pending (make-hash-table :test 'equal)))
-      (dotimes (s (length (dstate-strata st)))
-        (let ((rules (remove-if-not (lambda (cr) (gethash (car (crule-head cr)) reach))
-                                    (aref (dstate-strata st) s)))
-              (heads '()))
-          (when rules
-            (flet ((collect (cr)
-                     (let ((head (comp-head (%crule-compiled cr))))
-                       (lambda (env)
-                         (charge-budget meter)
-                         (let ((h (%instantiate head env)))
-                           (unless (or (gethash h pending) (in-model-p st h))
-                             (setf (gethash h pending) t)
-                             (push h heads)))))))
-              (dolist (cr rules)
-                (%solve-all st (%crule-compiled cr) :new (collect cr)))
-              (loop while heads
-                    do (let ((entered heads))
-                         (setf heads '())
-                         (dolist (h entered)
-                           (%rtab-insert (gethash (car h) rels) h))
+    ;; A round's heads go in when it ends (E1); inserting them drops the
+    ;; duplicates and the facts already there.
+    (dotimes (s (length (dstate-strata st)))
+      (let ((rules (remove-if-not (lambda (cr) (gethash (car (crule-head cr)) reach))
+                                  (aref (dstate-strata st) s)))
+            (heads '()))
+        (when rules
+          (flet ((collect (cr)
+                   (let ((head (comp-head (%crule-compiled cr))))
+                     (lambda (env)
+                       (charge-budget meter)
+                       (push (%instantiate head env) heads)))))
+            (dolist (cr rules)
+              (%solve-all st (%crule-compiled cr) :new (collect cr)))
+            (loop while heads
+                  do (let ((entered (loop for h in heads
+                                          when (%rtab-insert (gethash (car h) rels) h)
+                                            collect h)))
+                       (setf heads '())
+                       (when entered
                          (let ((deltas (%round-deltas st s entered)))
                            (when (plusp (hash-table-count deltas))
                              (dolist (cr rules)
                                (%join-deltas st cr deltas nil :new (collect cr))))))))))))
+    (loop for r being the hash-keys of reach
+          do (let ((cell (gethash r (dstate-sizes st))))
+               (when cell
+                 (setf (car cell) (hash-table-count (rtab-all (gethash r rels)))))))
     (setf (dstate-heights st) nil
           (dstate-cone st) nil)))
 
