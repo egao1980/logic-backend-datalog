@@ -1,9 +1,9 @@
 (defsystem "logic-backend-datalog"
-  :version "0.7.0"
+  :version "0.8.0"
   :description "Pure-Lisp Datalog backend for logic-protocol: semi-naive, incremental (DRed), stratified negation, time steps"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "logic-protocol" "0.7.0"))
+  :depends-on ((:version "logic-protocol" "0.8.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -40,6 +40,8 @@
                (:file "incremental-cost-test")
                (:file "equivalence-test")
                (:file "perf-test")
+               (:file "year-model-test")
+               (:file "fresh-load-test")
                (:file "concurrency-test")
                (:file "spec-test"))
   :perform (test-op (o c)

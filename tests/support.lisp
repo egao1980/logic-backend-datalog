@@ -15,13 +15,20 @@
          (logic-backend-datalog::*set-at-a-time-minimum* ,minimum))
      ,@body))
 
+(defmacro with-fresh-load ((on) &body body)
+  "Run BODY with the fresh-load path (P7) allowed when ON."
+  `(let ((logic-backend-datalog::*fresh-load* ,on))
+     ,@body))
+
 (defun call-in-regime (regime thunk)
   "Call THUNK under :AUTO with REGIME's thresholds: :ALWAYS (every phase
-set-at-a-time), :NEVER (every phase per fact), :DEFAULT (the shipped values)."
+set-at-a-time), :NEVER (every phase per fact), both with no fresh load
+(P7), so every update is maintained incrementally; :DEFAULT (the shipped
+values, P7 on)."
   (with-strategy (:auto)
     (ecase regime
-      (:always (with-thresholds (0 1) (funcall thunk)))
-      (:never (with-thresholds (nil nil) (funcall thunk)))
+      (:always (with-fresh-load (nil) (with-thresholds (0 1) (funcall thunk))))
+      (:never (with-fresh-load (nil) (with-thresholds (nil nil) (funcall thunk))))
       (:default (funcall thunk)))))
 
 (defmacro collecting-modes ((var) &body body)
