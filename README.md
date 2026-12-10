@@ -5,9 +5,19 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 - semi-naive bottom-up evaluation, stratum by stratum;
 - incremental maintenance: semi-naive for additions, DRed (delete and re-derive) for retractions, across strata with stratified negation; an update costs about what it changes;
 - optional Dedalus-style time-step rules (`(rule (next …) :- …)`, `tick`);
+- stratified aggregates (`(aggregate :min|:max|:sum|:count …)`, logic-protocol 0.7);
 - proofs and why-not traces as the protocol defines them.
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
+
+0.7.0 runs logic-protocol 0.7.0 and evaluates stratified aggregates (logic-protocol#7). "The first free day after D" is one rule:
+
+```lisp
+(rule (substitute ?h ?t) :- (arrive ?h)
+      (aggregate :min ?t ?d (free ?d) (> ?d ?h)))
+```
+
+An aggregate runs as a filter once its group is bound; maintenance redoes a rule when a relation read inside one of its aggregates changes. EXPLAIN shows it as one `aggregate-step` with its witnesses, so a proof no longer walks the days. One calendar year (427 days, 1057 facts, first-in-first-out substitutes for competing holidays over a year end): 1.9 ms to build on SBCL against 5.5 ms for the queue walk the calendars prototype used (`succ` counters, a `next-day` chain), and proof height 9 against 805 (`bench-calendar-first-free-day`). Random programs in the `:auto` / `:reference` equivalence tests now include aggregates.
 
 0.6.0 runs logic-protocol 0.6.0 (real numbers, logic-protocol#18): `<`, `<=`, `>`, `>=` compare any two rationals, integers and ratios mixed, so a threshold such as `(>= ?p 9/10)` or one written as a float (`0.9d0`, read exactly as a rational by the protocol) works. The conformance suite adds `real-test`.
 

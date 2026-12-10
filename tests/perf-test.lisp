@@ -234,3 +234,77 @@ them again."
               "a bulk retraction costs about what the bulk assertion costs")
           (ok (at-least-times-faster-p ref-retract retract 5)
               "at least 5x faster than the reference over-delete"))))))
+
+;;; 0.7.0 (logic-protocol#7): "first free day after D" for one calendar
+;;; year, with aggregates and with the queue walk the calendars prototype
+;;; needed before them (succ counters, a next-day chain).
+
+(defun calendar-year-facts ()
+  "A 427-day window: (day D), (weekend D) when D mod 7 is 5 or 6,
+(next-day D D+1), (succ N N+1) for N < 65, (window-start 0), ten nominal
+holidays (six on weekends, three of them competing over a year end) and
+five occupied days."
+  (let ((nominal '(0 31 54 55 120 152 236 300 390 391 397))
+        (occupied '(392 393 394 395 396)))
+    (append (loop for d below 427
+                  collect (list 'day d)
+                  when (member (mod d 7) '(5 6)) collect (list 'weekend d)
+                  when (< d 426) collect (list 'next-day d (1+ d)))
+            (loop for n below 65 collect (list 'succ n (1+ n)))
+            '((window-start 0))
+            (mapcar (lambda (d) (list 'nominal d)) nominal)
+            (mapcar (lambda (d) (list 'occupied d)) occupied))))
+
+(defparameter *calendar-base-rules*
+  '((rule (occupied ?d) :- (nominal ?d))
+    (rule (free ?d) :- (day ?d) (not (weekend ?d)) (not (occupied ?d)))
+    (rule (arrive ?h) :- (nominal ?h) (weekend ?h))))
+
+(defparameter *calendar-aggregate-rules*
+  '((rule (prev ?h ?p) :- (arrive ?h) (aggregate :max ?p ?x (arrive ?x) (< ?x ?h)))
+    (rule (substitute ?h ?t) :- (arrive ?h) (aggregate :count 0 (arrive ?x) (< ?x ?h))
+          (aggregate :min ?t ?d (free ?d) (> ?d ?h)))
+    (rule (substitute ?h ?t) :- (prev ?h ?p) (substitute ?p ?q)
+          (aggregate :min ?t ?d (free ?d) (> ?d ?h) (> ?d ?q)))))
+
+(defparameter *calendar-queue-rules*
+  '((rule (arrive-day ?d) :- (arrive ?d))
+    (rule (q-in ?d 0 0) :- (window-start ?d))
+    (rule (q-out ?d ?a1 ?s) :- (q-in ?d ?a ?s) (arrive-day ?d) (succ ?a ?a1))
+    (rule (q-arrival ?d ?a1) :- (q-in ?d ?a ?s) (arrive-day ?d) (succ ?a ?a1))
+    (rule (q-out ?d ?a ?s1) :- (q-in ?d ?a ?s) (not (arrive-day ?d)) (free ?d) (< ?s ?a) (succ ?s ?s1))
+    (rule (q-served ?d ?s1) :- (q-in ?d ?a ?s) (not (arrive-day ?d)) (free ?d) (< ?s ?a) (succ ?s ?s1))
+    (rule (q-out ?d ?a ?s) :- (q-in ?d ?a ?s) (not (arrive-day ?d)) (not (free ?d)))
+    (rule (q-out ?d ?a ?s) :- (q-in ?d ?a ?s) (not (arrive-day ?d)) (free ?d) (= ?s ?a))
+    (rule (q-in ?e ?a ?s) :- (q-out ?d ?a ?s) (next-day ?d ?e))
+    (rule (substitute ?h ?t) :- (q-served ?t ?k) (q-arrival ?h ?k))))
+
+(defun calendar-program (rules)
+  (make-program :rules (append *calendar-base-rules* rules) :facts (calendar-year-facts)
+                :budget :unlimited))
+
+(deftest bench-calendar-first-free-day
+  (let* ((facts (length (calendar-year-facts)))
+         (agg-p (calendar-program *calendar-aggregate-rules*))
+         (queue-p (calendar-program *calendar-queue-rules*))
+         (agg (best-seconds 5 (lambda () (calendar-program *calendar-aggregate-rules*))))
+         (queue (best-seconds 5 (lambda () (calendar-program *calendar-queue-rules*))))
+         (agg-ref (with-strategy (:reference)
+                    (best-seconds 3 (lambda () (calendar-program *calendar-aggregate-rules*)))))
+         (agg-update (best-seconds 5 (lambda ()
+                                       (update agg-p :assert '((occupied 399)) :budget :unlimited)
+                                       (update agg-p :retract '((occupied 399)) :budget :unlimited))))
+         (fact '(substitute 397 401)))
+    (report (format nil "calendar year, ~D facts" facts)
+            "aggregates" agg "queue walk" queue "aggregates :reference" agg-ref
+            "aggregates update+undo" agg-update)
+    (ok (equal (program-facts agg-p :relation 'substitute)
+               (program-facts queue-p :relation 'substitute))
+        "the same substitutes as the queue walk")
+    (ok (member fact (program-facts agg-p :relation 'substitute) :test #'equal))
+    (let ((agg-height (proof-height (explain agg-p fact)))
+          (queue-height (proof-height (explain queue-p fact))))
+      (format t "~&  [bench] proof height of ~S: aggregates ~D, queue walk ~D~%"
+              fact agg-height queue-height)
+      (ok (< (* 10 agg-height) queue-height) "a proof one step per competing holiday"))
+    (ok (<= agg (+ queue 0.002d0)) "no slower than the queue walk")))
