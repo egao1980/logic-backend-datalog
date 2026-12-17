@@ -10,6 +10,8 @@ The default backend for [logic-protocol](https://github.com/egao1980/logic-proto
 
 Loading it sets `logic-protocol:*logic-backend*` when unset.
 
+0.8.1 bounds outside rules and facts (2026-12-17 review). `glob` matches greedily and backtracks to the last `*` only, so a pattern with many stars against a long string costs at most pattern × string steps, no longer one per way to split the string (#23). A join that derives nothing is charged too: every fact a join looks at counts, one budget step per 64, so the step limit and `:seconds` stop a body whose last filter always fails (#24). Callers see more steps on large joins; `logic-budget-exceeded` and its `continue` restart are unchanged.
+
 0.8.0 runs logic-protocol 0.8.0 and makes many small models built from one rule set cheap (#20, logic-protocol#21):
 
 - an update that only asserts, into a program whose model is small next to it (a rules-only program, an empty one, a `copy-program` of one, a `query … :assume` over one), rebuilds the reached relations from scratch with no incremental bookkeeping (P7 in the header of `src/backend.lisp`). Same model, same delta;

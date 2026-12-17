@@ -658,6 +658,28 @@ model change of the current call.")
       (cond ((logic-variable-p v) (push (cons v a) env))
             ((not (equal v a)) (return :fail))))))
 
+;;; Candidate rows (#24). A join whose last filter always fails derives
+;;; nothing, so the per-derivation charges never come; every fact a join
+;;; looks at is counted too, one step per +ROWS-PER-STEP+, so the step limit
+;;; and the deadline (tested in CHARGE-BUDGET) stop it.
+
+(defconstant +rows-per-step+ 64)
+
+(defvar *row-meter* nil "The BUDGET-METER of the operation running now, or NIL.")
+
+(defvar *rows* 0 "Candidate rows looked at since the last charge.")
+(declaim (fixnum *rows*))
+
+(declaim (inline %count-row))
+(defun %count-row ()
+  (when (and *row-meter* (>= (incf *rows*) +rows-per-step+))
+    (setf *rows* 0)
+    (charge-budget *row-meter*)))
+
+(defmacro %with-row-meter ((meter) &body body)
+  `(let ((*row-meter* ,meter) (*rows* 0))
+     ,@body))
+
 (defun %candidates (st atom env view)
   "A fresh list of facts of ATOM's relation that VIEW sees and that may match
 ATOM under ENV (the caller unifies)."
@@ -702,18 +724,31 @@ ATOM under ENV (the caller unifies)."
           (t (error "Unknown built-in ~S" name)))))
 
 (defun %glob (pattern string)
-  "Does PATTERN (* any run, ? one character) match the whole of STRING?"
-  (let ((np (length pattern)) (ns (length string)))
-    (labels ((match (i j)
-               (cond ((= i np) (= j ns))
-                     ((char= (char pattern i) #\*)
-                      (loop for k from j to ns thereis (match (1+ i) k)))
-                     ((= j ns) nil)
-                     ((or (char= (char pattern i) #\?)
-                          (char= (char pattern i) (char string j)))
-                      (match (1+ i) (1+ j)))
-                     (t nil))))
-      (match 0 0))))
+  "Does PATTERN (* any run, ? one character) match the whole of STRING?
+Greedy, backtracking to the last * only (#23): at most |PATTERN| x |STRING|
+steps, linear for the usual patterns, and no recursion."
+  (declare (string pattern string))
+  (let ((np (length pattern)) (ns (length string))
+        (i 0) (j 0) (star -1) (mark 0))
+    (declare (fixnum np ns i j star mark))
+    (loop
+      (cond ((< j ns)
+             (let ((c (and (< i np) (char pattern i))))
+               (cond ((and c (char/= c #\*) (or (char= c #\?) (char= c (char string j))))
+                      (incf i) (incf j))
+                     ((eql c #\*)
+                      ;; remember the star; first let it match nothing
+                      (setf star i mark j)
+                      (incf i))
+                     ((>= star 0)
+                      ;; let the last star take one more character
+                      (setf i (1+ star)
+                            mark (1+ mark)
+                            j mark))
+                     (t (return nil)))))
+            (t
+             (loop while (and (< i np) (char= (char pattern i) #\*)) do (incf i))
+             (return (= i np)))))))
 
 (defun %ground-in-p (lit env)
   (every (lambda (x) (%bound-p x env)) (cdr lit)))
@@ -816,6 +851,7 @@ solution. :MIN and :MAX of nothing are not found; :SUM skips non-rationals."
                    (cond ((logic-variable-p r) (%solve st rest (acons r value env) view fn))
                          ((equal r value) (%solve st rest env view fn)))))))
             (:atom (dolist (f (%candidates st lit env view))
+                     (%count-row)
                      (let ((e (%unify-args (cdr lit) (cdr f) env)))
                        (unless (eq e :fail)
                          (%solve st rest e view fn))))))))))
@@ -862,7 +898,8 @@ negation stays in the body, so it is still checked in VIEW."
 ;;;
 ;;; Charges: one per derivation (each body match, new head or not), one per
 ;;; over-deleted fact, one per re-derived fact, one per asserted base fact
-;;; that enters the model.
+;;; that enters the model, and one per 64 candidate rows a join looks at
+;;; (%COUNT-ROW, #24).
 ;;;
 ;;; This is %MAINTAIN-STRATUM, the :REFERENCE path. Under :AUTO the same
 ;;; phases run in %MAINTAIN-STRATUM-AUTO, phases 1 and 3 per fact or
@@ -993,10 +1030,18 @@ call (*CHANGE*)?"
 (defmethod backend-make-state ((backend datalog-backend))
   (make-dstate))
 
+(defmethod backend-add-rules :around ((backend datalog-backend) state rules meter)
+  (declare (ignore state rules))
+  (%with-row-meter (meter) (call-next-method)))
+
 (defmethod backend-add-rules ((backend datalog-backend) state rules meter)
   (with-transaction (state)
     (let ((new (%install-rules state rules)))
       (%maintain state '() '() (remove :normal new :key #'crule-kind :test-not #'eq) meter))))
+
+(defmethod backend-update :around ((backend datalog-backend) state assert retract meter)
+  (declare (ignore state assert retract))
+  (%with-row-meter (meter) (call-next-method)))
 
 (defmethod backend-update ((backend datalog-backend) state assert retract meter)
   (let* ((in-assert (let ((h (make-hash-table :test 'equal :size (max +small-table-size+ (length assert)))))
@@ -1012,6 +1057,10 @@ call (*CHANGE*)?"
           (dolist (f retracted) (base-remove state f))
           (dolist (f asserted) (base-add state f))
           (%maintain state retracted asserted '() meter)))))
+
+(defmethod backend-tick :around ((backend datalog-backend) state meter)
+  (declare (ignore state))
+  (%with-row-meter (meter) (call-next-method)))
 
 (defmethod backend-tick ((backend datalog-backend) state meter)
   (with-transaction (state)
@@ -1029,6 +1078,10 @@ call (*CHANGE*)?"
         (dolist (f retracted) (base-remove state f))
         (dolist (f asserted) (base-add state f))
         (%maintain state retracted asserted '() meter)))))
+
+(defmethod backend-query :around ((backend datalog-backend) state pattern meter)
+  (declare (ignore state pattern))
+  (%with-row-meter (meter) (call-next-method)))
 
 (defmethod backend-query ((backend datalog-backend) state pattern meter)
   (if (%auto-p)
@@ -1114,6 +1167,10 @@ copied, or, when FRESH, left out (P7 installs new ones)."
                       (setf (gethash relation (dstate-rels overlay)) (%copy-rtab tab)))))
              (dstate-rels st))
     overlay))
+
+(defmethod backend-assume :around ((backend datalog-backend) state rules facts meter)
+  (declare (ignore state rules facts))
+  (%with-row-meter (meter) (call-next-method)))
 
 (defmethod backend-assume ((backend datalog-backend) state rules facts meter)
   (declare (ignore rules))
@@ -1883,13 +1940,14 @@ keeps, and writes no table a step may be reading (E1)."
                             (vars (clit-vars c))
                             (consts (clit-consts c)))
                        (%do-facts (f bucket)
-                                (when (and (or (null added) (not (eq (gethash f added) :added)))
-                                           (or (null exclude) (not (gethash f exclude)))
-                                           (or (null height)
-                                               (let ((h (gethash f *heights*)))
-                                                 (and h (<= h height))))
-                                           (%match f codes vars consts env))
-                                  (run (1+ k)))))))))
+                         (%count-row)
+                         (when (and (or (null added) (not (eq (gethash f added) :added)))
+                                    (or (null exclude) (not (gethash f exclude)))
+                                    (or (null height)
+                                        (let ((h (gethash f *heights*)))
+                                          (and h (<= h height))))
+                                    (%match f codes vars consts env))
+                           (run (1+ k)))))))))
              (walk-view (step k exclude)
                ;; :NEW is the model. :OLD is the model without the net
                ;; additions plus the net removals, read through their own
