@@ -29,7 +29,8 @@
 (defsystem "logic-backend-datalog/tests"
   :description "logic-protocol's own tests and conformance suite on this backend, plus Datalog-specific tests: incremental cost, :AUTO = :REFERENCE equivalence, benchmarks"
   :depends-on ("logic-backend-datalog" "logic-protocol/tests" "logic-protocol/conformance"
-               "bordeaux-threads" (:version "rove" "0.11.1")
+               "bordeaux-threads" (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                "logic-backend-datalog/spec" "logic-backend-datalog/replay" (:version "spec-backend-quint" "0.1.1")
                "process-backend-uiop" "json-backend-jzon")
   :pathname "tests"
