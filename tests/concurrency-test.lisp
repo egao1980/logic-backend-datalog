@@ -59,3 +59,24 @@ evaluator of the calling thread."
             (ok (zerop wrong)
                 (format nil "~S run ~D: 8 x 200 calls, ~D wrong" strategy run wrong))))
         (ok (equal (program-facts p) model) "the program is unchanged")))))
+
+;;; #22: the write barrier of %PUBLISH, on every Lisp.
+
+(deftest published-values-are-complete
+  (let* ((done nil)
+         (torn 0)
+         (cell (list (make-array 64 :initial-element 0)))
+         (reader (bt:make-thread
+                  (lambda ()
+                    (loop until done
+                          do (let ((v (car cell)))
+                               (unless (every (lambda (x) (eql x (svref v 0))) v)
+                                 (incf torn))))))))
+    (loop for n from 1 to 20000
+          do (logic-backend-datalog::%publish (car cell)
+                                              (make-array 64 :initial-element n)))
+    (setf done t)
+    (bt:join-thread reader)
+    (ok (zerop torn))
+    (ok (eql 20000 (svref (car cell) 0)) "the last value stays")
+    (ok (eql 7 (logic-backend-datalog::%publish (car cell) 7)) "like SETF, the value is returned")))
