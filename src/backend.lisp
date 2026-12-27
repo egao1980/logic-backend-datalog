@@ -267,11 +267,11 @@ for every stratum phase whose input delta is not empty: PHASE :OVER-DELETE or
 
 (defmacro %publish (place value)
   "(SETF PLACE VALUE) for a cache other threads may read (README, Threads):
-VALUE is fully built before it becomes visible. A write barrier on SBCL
-(weakly ordered CPUs); elsewhere a plain SETF."
-  `(progn
-     #+sbcl (sb-thread:barrier (:write))
-     (setf ,place ,value)))
+VALUE is fully built before it becomes visible, on every Lisp."
+  (let ((new (gensym "VALUE")))
+    `(let ((,new ,value))
+       (stack-atomic:memory-barrier :write)
+       (setf ,place ,new))))
 
 (defconstant +small-table-size+ 4
   "The initial :SIZE of every table made per delta, round or level (P6).")
